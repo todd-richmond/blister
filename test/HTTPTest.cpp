@@ -16,10 +16,12 @@
  */
 
 #include "stdapi.h"
+#include <fstream>
 #include <signal.h>
 #include "Config.h"
 #include "Dispatch.h"
 #include "Log.h"
+#include "Resolver.h"
 #include "TestUtil.h"
 #include "Timing.h"
 #include "TLSSocket.h"
@@ -65,7 +67,12 @@ public:
 	using HTTPTLSServer::HTTPTLSServer;
 
     protected:
-	void get(bool) override { error(405); }
+	void get(bool) override {
+	    const char *host = attr("Host");
+
+	    status(200, "text/plain");
+	    reply(host ? host : "");
+	}
 	void post(void) override {
 	    status(200, "application/octet-stream");
 	    reply(postdata, postsz);
@@ -76,7 +83,7 @@ public:
 
     void connect(const Sockaddr &sa, uint count, ulong delay, ulong tmt,
 	ulong nap);
-    bool listen(const Sockaddr &sa);
+    bool listen(const Sockaddr &sa, Sockaddr *bound = nullptr);
 };
 
 // blocking HTTPClient on its own thread
@@ -190,16 +197,123 @@ void HTTPTest::connect(const Sockaddr &sa, uint count, ulong delay, ulong tmt,
     }
 }
 
-bool HTTPTest::listen(const Sockaddr &sa) {
+bool HTTPTest::listen(const Sockaddr &sa, Sockaddr *bound) {
     ListenSocket *ls = new ListenSocket(*this);
 
-    if (ls->listen(sa))
+    if (ls->listen(sa) && (!bound || ls->sockname(*bound)))
 	return true;	// -V::773
     delete ls;
     return false;
 }
 
 static void signal_handler(int) { qflag = true; }
+
+static int fails;
+
+#define CHECK(c) \
+    do { \
+	if (!(c)) { \
+	    ++fails; \
+	    tcerr << T("httptest:") << __LINE__ << T(": ") << T(#c) << endl; \
+	} \
+    } while (false)
+
+// one URL fetched through the Resolver; get() blocks the caller
+class Probe: public DispatchObj {
+public:
+    Probe(HTTPTest &ht, Resolver &r, const tstring &url): DispatchObj(ht),
+	client(*this, r, URL(url.c_str())), cv(mtx), req(*this) {}
+
+    bool get(void) {
+	req.send(done, *this, client, T("GET"), T("/"));
+
+	const Locker lkr(mtx);
+
+	while (!finished)
+	    if (!cv.wait(5000))
+		return false;
+	finished = false;
+	return true;
+    }
+
+    const AsyncHTTPClient::Request &result(void) const { return req; }
+
+private:
+    DSP_DECLARE(Probe, done) {
+	const Locker lkr(mtx);
+
+	finished = true;
+	cv.broadcast();
+    }
+
+    AsyncHTTPTLSClient client;
+    bool finished = false;
+    Lock mtx;
+    Condvar cv;
+    AsyncHTTPClient::Request req;
+};
+
+// Resolver names, IDN A-labels in Host and https URLs defaulting to TLS
+static int unit(HTTPTest &ht, Config &cfg) {
+    const tstring hosts(T("httptest.hosts"));
+    const tchar *sect = T("dns.resolver.test");
+    vector<unique_ptr<Probe>> kept;
+    string longidn;
+    Resolver res;
+    tstring err;
+    Sockaddr bound, sa(T("127.0.0.1"), (ushort)0, Sockaddr::TCP);
+
+    ofstream(hosts.c_str()) << "127.0.0.1 local.test xn--bcher-kva.example\n";
+    cfg.set(T("hosts"), hosts.c_str(), sect);
+    cfg.set(T("nameservers"), T("127.0.0.1:9"), sect);
+    if (!ht.start(4) || !ht.listen(sa, &bound)) {
+	tcerr << T("httptest: unable to start") << endl;
+	return 1;
+    }
+    res.init(ht, T("test"));
+    res.refresh();
+
+    // the server echoes the Host header it received
+    const auto fetch = [&](const char *scheme, const string &name, const
+	char *seen, int e = 0) {
+	const string port(to_string((uint)bound.port()));
+	const string host(string(seen) + ':' + port);
+	const string url(string(scheme) + "://" + name + ':' + port + '/');
+
+	kept.push_back(make_unique<Probe>(ht, res, astringtotstring(url)));
+
+	Probe &p = *kept.back();
+
+	for (int i = 0; i < (e ? 1 : 2); ++i) {	// the second reuses the socket
+	    const auto &r = p.result();
+
+	    CHECK(p.get());
+	    CHECK(r.err() == e);
+	    if (!e)
+		CHECK(r.status() == 200 &&
+		    string_view(r.data(), r.size()) == host);
+	}
+    };
+
+    fetch("http", "local.test", "local.test");
+#if defined(HAVE_IDN2) || defined(_WIN32)
+    fetch("http", "b\xc3\xbc" "cher.example", "xn--bcher-kva.example");
+#endif
+    for (uint u = 0; u < 64; ++u)		// A-label over 63 octets
+	longidn += "\xc3\xbc";
+    fetch("http", longidn, "", EINVAL);
+    cfg.set(T("tls.enable"), true, HTTPServerSocket::section());
+    cfg.set(T("tls.verify"), false, HTTPServerSocket::section());
+    if (TLSContext::client().init(cfg, HTTPServerSocket::section(), err) &&
+	HTTPTLSServer::tlsctx.init(cfg, HTTPServerSocket::section(), err))
+	fetch("https", "local.test", "local.test");
+    kept.clear();
+    ht.stop();
+    (void)tunlink(hosts.c_str());
+    if (!fails)
+	tcout << T("httptest: ok") << endl;
+    return fails != 0;
+}
 
 int tmain(int argc, const tchar * const argv[]) {
     bool client = true, server = true, sync = false;
@@ -238,6 +352,8 @@ int tmain(int argc, const tchar * const argv[]) {
 	    tls = true;
 	} else if (!tstricmp(argv[i], T("-t")) && i + 1 < argc) {
 	    tmt = tstrtoul(argv[++i], nullptr, 10);
+	} else if (!tstricmp(argv[i], T("-u"))) {
+	    return unit(ht, config);
 	} else if (!tstricmp(argv[i], T("-v"))) {
 	    dlog.level(dlog.level() < Log::Trace ?
 		Log::Level(dlog.level() + 1) : Log::Trace);
@@ -258,6 +374,7 @@ int tmain(int argc, const tchar * const argv[]) {
 		T("\t[-s]\n")
 		T("\t[-ssl]\n")
 		T("\t[-t timeout]\n")
+		T("\t[-u]\n")
 		T("\t[-v*]\n")
 		T("\t[-w wait]\n")
 		T("\tdatafile | datastr") << endl;

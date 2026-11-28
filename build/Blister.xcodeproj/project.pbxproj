@@ -36,7 +36,9 @@
 		F7AA214B13149FAF00272F6A /* Log.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA213213149FAF00272F6A /* Log.cpp */; };
 		F7AA214C13149FAF00272F6A /* Log.h in Headers */ = {isa = PBXBuildFile; fileRef = F7AA213313149FAF00272F6A /* Log.h */; };
 		F7AA214F13149FAF00272F6A /* Service.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA213613149FAF00272F6A /* Service.cpp */; };
+		1F75C848D4E793834A2F5220 /* Resolver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 189459C7825E1561F401E8F1 /* Resolver.cpp */; };
 		F7AA215013149FAF00272F6A /* Service.h in Headers */ = {isa = PBXBuildFile; fileRef = F7AA213713149FAF00272F6A /* Service.h */; };
+		1251728C91F1884CC929E1D3 /* Resolver.h in Headers */ = {isa = PBXBuildFile; fileRef = 1978AE8702A3FF95D7833A19 /* Resolver.h */; };
 		F7AA215113149FAF00272F6A /* SMTPClient.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA213813149FAF00272F6A /* SMTPClient.cpp */; };
 		F7AA215213149FAF00272F6A /* SMTPClient.h in Headers */ = {isa = PBXBuildFile; fileRef = F7AA213913149FAF00272F6A /* SMTPClient.h */; };
 		F7AA215313149FAF00272F6A /* Socket.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA213A13149FAF00272F6A /* Socket.cpp */; };
@@ -211,7 +213,9 @@
 		F7AA213213149FAF00272F6A /* Log.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Log.cpp; path = ../lib/Log.cpp; sourceTree = "<group>"; };
 		F7AA213313149FAF00272F6A /* Log.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Log.h; path = ../lib/Log.h; sourceTree = "<group>"; };
 		F7AA213613149FAF00272F6A /* Service.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Service.cpp; path = ../lib/Service.cpp; sourceTree = "<group>"; };
+		189459C7825E1561F401E8F1 /* Resolver.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Resolver.cpp; path = ../lib/Resolver.cpp; sourceTree = "<group>"; };
 		F7AA213713149FAF00272F6A /* Service.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Service.h; path = ../lib/Service.h; sourceTree = "<group>"; };
+		1978AE8702A3FF95D7833A19 /* Resolver.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Resolver.h; path = ../lib/Resolver.h; sourceTree = "<group>"; };
 		F7AA213813149FAF00272F6A /* SMTPClient.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = SMTPClient.cpp; path = ../lib/SMTPClient.cpp; sourceTree = "<group>"; };
 		F7AA213913149FAF00272F6A /* SMTPClient.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = SMTPClient.h; path = ../lib/SMTPClient.h; sourceTree = "<group>"; };
 		F7AA213A13149FAF00272F6A /* Socket.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Socket.cpp; path = ../lib/Socket.cpp; sourceTree = "<group>"; };
@@ -364,7 +368,9 @@
 				7363C356AEF08D9F843A019B /* MPHTTPServer.cpp */,
 				3D9D0213919C9B6C50D86D97 /* MPHTTPServer.h */,
 				F7AA213613149FAF00272F6A /* Service.cpp */,
+				189459C7825E1561F401E8F1 /* Resolver.cpp */,
 				F7AA213713149FAF00272F6A /* Service.h */,
+				1978AE8702A3FF95D7833A19 /* Resolver.h */,
 				F7AA213813149FAF00272F6A /* SMTPClient.cpp */,
 				F7AA213913149FAF00272F6A /* SMTPClient.h */,
 				F7AA213A13149FAF00272F6A /* Socket.cpp */,
@@ -413,6 +419,7 @@
 				F7AA214A13149FAF00272F6A /* HTTPServer.h in Headers */,
 				F7AA214C13149FAF00272F6A /* Log.h in Headers */,
 				F7AA215013149FAF00272F6A /* Service.h in Headers */,
+				1251728C91F1884CC929E1D3 /* Resolver.h in Headers */,
 				F7AA215213149FAF00272F6A /* SMTPClient.h in Headers */,
 				F7AA215413149FAF00272F6A /* Socket.h in Headers */,
 				F7AA215513149FAF00272F6A /* stdapi.h in Headers */,
@@ -737,6 +744,7 @@
 				F7AA214913149FAF00272F6A /* HTTPServer.cpp in Sources */,
 				F7AA214B13149FAF00272F6A /* Log.cpp in Sources */,
 				F7AA214F13149FAF00272F6A /* Service.cpp in Sources */,
+				1F75C848D4E793834A2F5220 /* Resolver.cpp in Sources */,
 				F7AA215113149FAF00272F6A /* SMTPClient.cpp in Sources */,
 				F7AA215313149FAF00272F6A /* Socket.cpp in Sources */,
 				F7AA215713149FAF00272F6A /* Thread.cpp in Sources */,

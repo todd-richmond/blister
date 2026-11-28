@@ -257,6 +257,16 @@ string HTTPResponse::hosthdr(const Sockaddr &sa) {
     return tstringtoastring(host);
 }
 
+string HTTPResponse::hosthdr(const tstring &name, const URL &url) {
+    string host(tstringtoastring(name));
+
+    if (host.find(':') != string::npos)
+	host = '[' + host + ']';
+    if (url.port() != (url.prot() == T("https") ? 443 : 80))
+	host += ':' + to_string((uint)url.port());
+    return host;
+}
+
 // RFC 9112 9.3.1: only these may be retried after being sent
 bool HTTPResponse::idempotent(const tchar *op) {
     static constexpr const tchar *ops[] = {
@@ -1013,13 +1023,17 @@ bool AsyncHTTPClient::Request::setup(DispatchObjCB cb, DispatchObj &co,
 AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, const Sockaddr &sa, Timing *tm):
     addr(sa), host(HTTPResponse::hosthdr(sa)), intake(*new Intake(*s, *this)),
     parser(*s), sock(*s), timing(tm) {
-    if (timing) {
-	const tstring ip(addr.ipstr());
+    if (timing)
+	keys(addr.ipstr());
+}
 
-	ckey = T("conn:") + ip;
-	rkey = T("read:") + ip;
-	wkey = T("write:") + ip;
-    }
+AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url,
+    Timing *tm): name(hostname(url)), host(HTTPResponse::hosthdr(name, url)),
+    intake(*new Intake(*s, *this)), parser(*s), sock(*s), timing(tm) {
+    dns = make_unique<DispatchResolvAddr>(intake, r);
+    port = url.port();
+    if (timing)
+	keys(name);
 }
 
 AsyncHTTPClient::Flow AsyncHTTPClient::bad(int err) {
@@ -1061,7 +1075,11 @@ void AsyncHTTPClient::connect(void) {
     connects++;
     if (timing)
 	cstart = Timing::now();
-    sock.connect(addr, cto);
+    if (dns)
+	dns->lookup(Intake::resolved, intake, addrs, tstringtoastring(name),
+	    port);
+    else
+	sock.connect(addr, cto);
 }
 
 void AsyncHTTPClient::connected(void) {
@@ -1099,12 +1117,40 @@ void AsyncHTTPClient::connected(void) {
     }
 }
 
+// RFC 5891: DNS, Host and SNI need the A-label form of an IDN
+tstring AsyncHTTPClient::hostname(const URL &url) {
+    const tstring &h = url.host();
+
+    if (ranges::none_of(h, [](tchar c) { return (tuchar)c >= 0x80; }))
+	return h;
+    return astringtotstring(Resolver::domain_to_ace(tstringtoastring(h)));
+}
+
+void AsyncHTTPClient::keys(const tstring &id) {
+    ckey = T("conn:") + id;
+    rkey = T("read:") + id;
+    wkey = T("write:") + id;
+}
+
 void AsyncHTTPClient::opened(void) {
     state = Open;
     parser.reset();
     dlogd(Log::mod(T("http")), Log::cmd(T("connect")), Log::kv(T("addr"),
 	addr.ipstr()));
     io();
+}
+
+void AsyncHTTPClient::resolved(void) {
+    const int e = dns->err();
+
+    if (e) {
+	dlogi(Log::mod(T("http")), Log::cmd(T("resolve")), Log::kv(T("host"),
+	    name), Log::error(tstrerror(e)));
+	down(e, Down::Fail);
+	return;
+    }
+    addr = addrs.peek()->val;
+    sock.connect(addr, cto);
 }
 
 void AsyncHTTPClient::shake(void) {

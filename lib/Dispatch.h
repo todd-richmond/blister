@@ -72,7 +72,8 @@ enum DispatchFlag: dspflag_t {
     DSP_SelectWrite = 0x4000,
     DSP_SelectClose = 0x8000,
     DSP_Polled = 0x10000,
-    DSP_Armed = 0x20000
+    DSP_Armed = 0x20000,
+    DSP_PollFailed = 0x40000
 };
 
 class DispatchObj;
@@ -186,6 +187,7 @@ private:
     void cancelSocket(DispatchSocket &ds, bool del = false);
     void pollSocket(DispatchSocket &ds, dspcb_t cb, ulong timeout,
 	DispatchMsg msg);
+    void retry(DispatchSocket &ds);
     void unmapSocket(DispatchSocket &ds, socket_t fd);
 
     void cleanup(void);

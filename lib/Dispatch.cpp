@@ -66,9 +66,10 @@ static constexpr uint MAX_EVENTS = 128;
 static constexpr uint MAX_WAIT_TIME = 1 * 60 * 1000;
 static constexpr uint MAX_IDLE_TIMER = 10 * 1000;
 static constexpr uint MIN_IDLE_TIMER = 1 * 1000;
+static constexpr uint POLL_RETRY_TIME = 100;
 
 static constexpr dspflag_t DSP_IO = DSP_Acceptable | DSP_Readable |
-    DSP_Writeable | DSP_Closeable;
+    DSP_Writeable | DSP_Closeable | DSP_PollFailed;
 static constexpr dspflag_t DSP_ReadyAll = DSP_Ready | DSP_ReadyGroup;
 static constexpr dspflag_t DSP_PostCB = DSP_Freed | DSP_Ready;
 static constexpr dspflag_t DSP_SelectAll = DSP_Connecting | DSP_SelectAccept |
@@ -907,8 +908,11 @@ DispatchTimer *Dispatcher::handleTimers(msec_t now) {
 		DispatchTimer::DSP_NEVER_DUE, memory_order_relaxed) ||
 		!(dt->flags & DSP_Scheduled)))
 		continue;
-	    if (!(dt->flags & DSP_ReadyAll))
-		dt->msg = DispatchTimeout;
+	    if (!(dt->flags & DSP_ReadyAll)) {
+		dt->msg = UNLIKELY(dt->flags & DSP_PollFailed) ? DispatchClose :
+		    DispatchTimeout;
+		dt->flags &= ~DSP_PollFailed;
+	    }
 	    if (enqueue(*dt, false))
 		rcnt++;
 	}
@@ -1362,13 +1366,20 @@ void Dispatcher::pollSocket(DispatchSocket &ds, DispatchObj::DispatchObjCB cb,
 	ds.flags |= DSP_Polled;
 	olock.unlock();
     } else {
+	const bool transient = errno == ENOMEM || errno == ENOSPC;
+
 	if (op == EPOLL_CTL_ADD)
 	    ds.mapped = false;
 	ds.evmask = 0;
 	ds.flags &= ~(DSP_SelectAll | DSP_Armed);
-	removeTimer(ds);
-	ds.msg = DispatchClose;
-	ready(ds);
+	if (transient) {
+	    olock.unlock();
+	    retry(ds);
+	} else {
+	    removeTimer(ds);
+	    ds.msg = DispatchClose;
+	    ready(ds);
+	}
     }
 #elif defined(DSP_KQUEUE)
     event_t chgs[6], evts[MIN_EVENTS];
@@ -1394,15 +1405,47 @@ void Dispatcher::pollSocket(DispatchSocket &ds, DispatchObj::DispatchObjCB cb,
 	    (ulong)(tmt - now), NULL);
 	tmt = 0;
     }
+    bool nomem = false;
     int n;
 
     RETRY(n = kevent(evtfd, chgs, (int)nevts, evts, MIN_EVENTS, &zerots));
-    if (LIKELY(n > 0))
-	handleEvents(evts, (uint)n);
+    if (UNLIKELY(n < 0))
+	nomem = errno == ENOMEM;
+    nevts = 0;
+    for (int i = 0; i < n; ++i) {
+	if (UNLIKELY((evts[i].flags & EV_ERROR) && evts[i].data == ENOMEM &&
+	    (DispatchSocket *)evts[i].udata == &ds))
+	    nomem = true;
+	else
+	    evts[nevts++] = evts[i];
+    }
+    if (nevts)
+	handleEvents(evts, nevts);
+    if (UNLIKELY(nomem))
+	retry(ds);
 #endif
     if (tmt)
 	wakeup((ulong)(tmt - now));
 #endif
+}
+
+// Close after a pause so callers that poll again cannot spin
+void Dispatcher::retry(DispatchSocket &ds) {
+    const msec_t tmt = mticks() + POLL_RETRY_TIME;
+
+    olock.lock();
+    ds.flags &= ~(DSP_SelectAll | DSP_Armed);
+    ds.flags |= DSP_PollFailed;
+    olock.unlock();
+    tlock.lock();
+    timers.set(ds, tmt);
+    if (tmt < due) {
+	due = tmt;
+	tlock.unlock();
+	wakeup(POLL_RETRY_TIME);
+    } else {
+	tlock.unlock();
+    }
 }
 
 void Dispatcher::addReady(DispatchObj &obj, DispatchObj::DispatchObjCB cb,

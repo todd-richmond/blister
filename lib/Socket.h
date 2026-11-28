@@ -73,6 +73,7 @@ inline int sockerrno(void) { return errno; }
 #endif
 
 #include <algorithm>
+#include <span>
 #include <utility>
 #include <vector>
 #include "Streams.h"
@@ -151,6 +152,10 @@ public:
 	return port() ? set(host, port(), proto) : set(host, proto);
     }
     tstring ip(void) const;
+    // numeric text or 4/16 network order bytes; never blocks and keeps the
+    // port like host()
+    bool ip(const tchar *addr);
+    bool ip(span<const uchar> addr);
     tstring ipstr(void) const { return str(ip()); }
     bool ipv4(void) const { return family() == AF_INET; }
     bool ipv6(void) const { return family() == AF_INET6; }
@@ -176,6 +181,7 @@ public:
     void port(ushort port);
     Proto proto(void) const;
     const tstring &requestedhost(void) const { return requested; }
+    void requestedhost(tstring_view host) { requested = tstring(host); }
     bool service(const tchar *service, Proto proto = TCP);
     bool set(const addrinfo *ai);
     bool set(const addrinfo *ai, tstring_view reqhost);

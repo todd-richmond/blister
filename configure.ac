@@ -75,6 +75,16 @@ AC_CHECK_LIB([rt], [clock_gettime])
 AC_CHECK_LIB([socket], [socket])
 AC_SEARCH_LIBS([gethostbyname], [nsl])
 
+# libidn2 is optional: without it the resolver handles only ASCII domains
+IDN2_CPPFLAGS=
+IDN2_LIBS=
+AC_CHECK_HEADER([idn2.h],
+    [AC_CHECK_LIB([idn2], [idn2_lookup_u8],
+	[IDN2_CPPFLAGS=-DHAVE_IDN2
+	 IDN2_LIBS=-lidn2])])
+AC_SUBST([IDN2_CPPFLAGS])
+AC_SUBST([IDN2_LIBS])
+
 # uvechotest is an optional libuv-based analog of echotest; shell out to
 # pkg-config directly rather than using PKG_CHECK_MODULES since pkg.m4 is
 # not reliably on aclocal's search path across environments

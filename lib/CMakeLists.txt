@@ -1,9 +1,10 @@
 set(blister_obj_INC_SOURCE Config.h Dispatch.h HTTPClient.h HTTPServer.h Log.h
-    LRUCache.h ResourcePool.h Service.h SMTPClient.h Socket.h stdapi.h Streams.h
-    Thread.h Timing.h)
+    LRUCache.h Resolver.h ResourcePool.h Service.h SMTPClient.h Socket.h
+    stdapi.h Streams.h Thread.h Timing.h)
 
 set(blister_obj_LIB_SOURCE Config.cpp Dispatch.cpp HTTPClient.cpp HTTPServer.cpp
-    Log.cpp Service.cpp Socket.cpp SMTPClient.cpp Thread.cpp Timing.cpp)
+    Log.cpp Resolver.cpp Service.cpp Socket.cpp SMTPClient.cpp Thread.cpp
+    Timing.cpp)
 
 if(WIN32)
     list(APPEND blister_obj_LIB_SOURCE Windows.cpp)
@@ -16,6 +17,11 @@ set_target_properties(blister_obj PROPERTIES POSITION_INDEPENDENT_CODE 1)
 target_compile_definitions(blister_obj PRIVATE BUILD_BLISTER)
 target_include_directories(blister_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(blister_obj PRIVATE ${CMAKE_DL_LIBS})
+if(IDN2_INCLUDE_DIR AND IDN2_LIBRARY)
+    target_compile_definitions(blister_obj PRIVATE HAVE_IDN2)
+    target_include_directories(blister_obj PRIVATE ${IDN2_INCLUDE_DIR})
+    target_link_libraries(blister_obj PRIVATE ${IDN2_LIBRARY})
+endif()
 # LifoSemaphore 128-bit CAS
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     target_link_libraries(blister_obj PRIVATE atomic)

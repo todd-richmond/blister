@@ -950,8 +950,8 @@ using namespace std;
 extern BLISTER wstring _achartowstring(string_view s);
 extern BLISTER string _wchartoastring(wstring_view s);
 
-inline wstring astringtowstring(const string &s) { return _achartowstring(s); }
-inline string wstringtoastring(const wstring &s) { return _wchartoastring(s); }
+inline wstring astringtowstring(string_view s) { return _achartowstring(s); }
+inline string wstringtoastring(wstring_view s) { return _wchartoastring(s); }
 
 #define achartowchar(s)		achartowstring(s).c_str()
 #define achartowstring(s)	_achartowstring(s)

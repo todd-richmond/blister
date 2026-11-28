@@ -1,0 +1,1086 @@
+/*
+ * Copyright 2001-2026 Todd Richmond
+ *
+ * This file is part of Blister - a light weight, scalable, high performance
+ * C++ server framework.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License").
+ * You may not use this file except in compliance with the License. You may
+ * obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "stdapi.h"
+#include <fstream>
+#include "Config.h"
+#include "Dispatch.h"
+#include "HTTPServer.h"
+#include "Resolver.h"
+#include "TestUtil.h"
+#include "Timing.h"
+
+static int fails;
+
+#define EXPECT(c) \
+    do { \
+	if (!(c)) { \
+	    ++fails; \
+	    tcerr << T("dnstest:") << __LINE__ << T(": ") << T(#c) << endl; \
+	} \
+    } while (false)
+
+static uint be16(const uchar *p) { return (uint)(p[0] << 8 | p[1]); }
+
+static void put16(vector<uchar> &v, uint x) {
+    v.push_back((uchar)(x >> 8));
+    v.push_back((uchar)x);
+}
+
+static void put32(vector<uchar> &v, uint x) {
+    put16(v, x >> 16);
+    put16(v, x & 0xffff);
+}
+
+static void put_name(vector<uchar> &v, string_view name) {
+    for (size_t b = 0; b < name.size();) {
+	const size_t e = min(name.find('.', b), name.size());
+
+	v.push_back((uchar)(e - b));
+	v.insert(v.end(), name.begin() + (ptrdiff_t)b, name.begin() +
+	    (ptrdiff_t)e);
+	b = e + 1;
+    }
+    v.push_back(0);
+}
+
+// resource record owned by the question name
+static void rr(vector<uchar> &v, uint type, uint ttl, const vector<uchar> &rd) {
+    v.push_back(0xc0);
+    v.push_back(0x0c);
+    put16(v, type);
+    put16(v, 1);
+    put32(v, ttl);
+    put16(v, (uint)rd.size());
+    v.insert(v.end(), rd.begin(), rd.end());
+}
+
+static void soa(vector<uchar> &v, uint ttl, uint minimum) {
+    vector<uchar> rd;
+
+    put_name(rd, "ns.test");
+    put_name(rd, "host.test");
+    for (uint u : {1U, 3600U, 600U, 86400U, minimum})
+	put32(rd, u);
+    rr(v, 6, ttl, rd);
+}
+
+// scripted nameserver on one loopback port for both UDP and TCP
+class FakeDNS {
+public:
+    struct Seen {
+	string name;
+	uint optsize;
+	ushort id, type;
+	bool opt, tcp;
+    };
+
+    explicit FakeDNS(Dispatcher &d): dsp(d) {}
+
+    uint count(const string &name, bool tcp, ushort type = 0) {
+	const Locker lkr(mtx);
+	uint n = 0;
+
+	for (const Seen &s : log)
+	    n += s.name == name && s.tcp == tcp && (!type || s.type == type);
+	return n;
+    }
+    ushort port(void) const { return portno; }
+    uint queries(void) const { return nq; }
+    vector<Seen> seen(void) {
+	const Locker lkr(mtx);
+
+	return log;
+    }
+    bool start(const tchar *host = T("127.0.0.1"), ushort port = 0);
+
+private:
+    class TCPListen: public DispatchListenSocket {
+    public:
+	explicit TCPListen(FakeDNS &f): DispatchListenSocket(f.dsp), srv(f) {}
+
+    protected:
+	void onAccept(Socket &sock) override;
+
+    private:
+	FakeDNS &srv;
+    };
+
+    class TCPSock final: public DispatchServerSocket {
+    public:
+	TCPSock(FakeDNS &f, const Socket &s): DispatchServerSocket(f.dsp, s),
+	    srv(f) {}
+
+	void start(void) override;
+
+    private:
+	bool flush(void);
+
+	DSP_DECLARE(TCPSock, onReadable);
+
+	vector<uchar> in, out;
+	uint got = 0, sent = 0;
+	FakeDNS &srv;
+    };
+
+    class UDPSock final: public DispatchIOSocket {
+    public:
+	explicit UDPSock(FakeDNS &f): DispatchIOSocket(f.dsp, SOCK_DGRAM),
+	    srv(f) {}
+
+	bool start(const Sockaddr &sa);
+
+    private:
+	DSP_DECLARE(UDPSock, onReadable);
+
+	FakeDNS &srv;
+    };
+
+    struct Query {
+	string name;
+	uint optsize, qend;
+	ushort id, type;
+	bool opt;
+    };
+
+    bool handle(const uchar *p, uint n, bool tcp, vector<vector<uchar>> &out);
+    void tcpconn(Socket &c);
+    void tcploop(void);
+    void udploop(void);
+    static bool parse(const uchar *p, uint n, Query &q);
+    static vector<uchar> build(const uchar *req, const Query &q, uint rcode,
+	bool tc, const vector<uchar> &an, uint ancount, const vector<uchar> &ns,
+	uint nscount);
+
+    uint drops = 0;
+    Dispatcher &dsp;
+    vector<Seen> log;
+    TCPListen lsn{*this};
+    Lock mtx;
+    ushort portno = 0;
+    vector<unique_ptr<UDPSock>> udps;
+
+public:
+    uint naddrs = 1, udpsockets = 4;
+    bool logging = true;
+    uint truncs(void) const { return ntc; }
+
+private:
+    atomic<uint> nq = 0, ntc = 0;
+};
+
+bool FakeDNS::start(const tchar *host, ushort port) {
+    Sockaddr sa(host, port, Sockaddr::TCP);
+    uint n = 1;
+
+    if (!lsn.listen(sa, false) || !lsn.sockname(sa))
+	return false;
+    portno = sa.port();
+    sa = Sockaddr(host, portno, Sockaddr::UDP);
+#ifdef SO_REUSEPORT
+    n = udpsockets;
+#endif
+    for (uint u = 0; u < n; ++u) {
+	udps.emplace_back(new UDPSock(*this));
+	if (!udps.back()->start(sa))
+	    return false;
+    }
+    return true;
+}
+
+bool FakeDNS::parse(const uchar *p, uint n, Query &q) {
+    uint off = 12;
+
+    if (n < 17)
+	return false;
+    q.id = (ushort)be16(p);
+    while (off < n && p[off]) {
+	const uint len = p[off];
+
+	if (off + 1 + len > n)
+	    return false;
+	if (!q.name.empty())
+	    q.name += '.';
+	q.name.append((const char *)p + off + 1, len);
+	off += len + 1;
+    }
+    if (off + 5 > n)
+	return false;
+    q.type = (ushort)be16(p + off + 1);
+    q.qend = off + 5;
+    q.opt = be16(p + 10) && n >= q.qend + 11 && !p[q.qend] && be16(p + q.qend +
+	1) == 41;
+    q.optsize = q.opt ? be16(p + q.qend + 3) : 0;
+    return true;
+}
+
+vector<uchar> FakeDNS::build(const uchar *req, const Query &q, uint rcode,
+    bool tc, const vector<uchar> &an, uint ancount, const vector<uchar> &ns,
+    uint nscount) {
+    vector<uchar> v(req, req + 2);
+
+    v.push_back((uchar)(0x81 | (tc ? 0x02 : 0)));
+    v.push_back((uchar)(0x80 | rcode));
+    put16(v, 1);
+    put16(v, ancount);
+    put16(v, nscount);
+    put16(v, 0);
+    v.insert(v.end(), req + 12, req + q.qend);
+    v.insert(v.end(), an.begin(), an.end());
+    v.insert(v.end(), ns.begin(), ns.end());
+    return v;
+}
+
+bool FakeDNS::handle(const uchar *p, uint n, bool tcp,
+    vector<vector<uchar>> &out) {
+    Query q;
+    vector<uchar> an, ns;
+    uint rcode = 0, ancount = 0, nscount = 0;
+    bool tc = false, drop = false;
+
+    if (!parse(p, n, q))
+	return false;
+    ++nq;
+    if (logging || q.name == "drop.test") {
+	const Locker lkr(mtx);
+
+	if (logging)
+	    log.push_back({q.name, q.optsize, q.id, q.type, q.opt, tcp});
+	drop = q.name == "drop.test" && ++drops == 1;
+    }
+    const string &nm = q.name;
+    const vector<uchar> v4{192, 0, 2, 1};
+    vector<uchar> v6(16);
+    v6[0] = 0x20;
+    v6[1] = 0x01;
+    v6[2] = 0x0d;
+    v6[3] = 0xb8;
+    v6[15] = 1;
+
+    if (drop)
+	return true;
+    if (nm == "slow.test")
+	this_thread::sleep_for(chrono::milliseconds(100));
+    if (nm == "nx.test" || nm == "nxshort.test" || (nm.ends_with(".dom.test") &&
+	nm != "x.dom.test")) {
+	rcode = 3;
+	soa(ns, nm == "nx.test" ? 30 : 1, nm == "nx.test" ? 10 : 1);
+	nscount = 1;
+    } else if (nm == "nodata.test") {
+	soa(ns, 30, 10);
+	nscount = 1;
+    } else if (nm == "fail.test") {
+	rcode = 2;
+    } else if (nm == "tc.test" && !tcp) {
+	tc = true;
+    } else if ((nm == "formerr.test" || nm == "formerr2.test") && q.opt) {
+	rcode = 1;
+    } else if (nm == "cname.test") {
+	vector<uchar> rd;
+
+	put_name(rd, "a.test");
+	rr(an, 5, 60, rd);
+	ancount = 1;
+    } else if (nm == "bigttl.test" || nm == "zerottl.test") {
+	rr(an, 1, nm[0] == 'b' ? 0x80000000U : 0, v4);
+	ancount = 1;
+    } else if (nm == "partial.test") {
+	rr(an, 1, 60, v4);
+	ancount = 2;
+    } else if (nm.ends_with(".load.test")) {
+	if (q.type == 1 || q.type == 28) {
+	    for (uint i = 0; i < naddrs; ++i) {
+		v6[15] = (uchar)(i + 1);
+		rr(an, q.type, 60, q.type == 1 ? vector<uchar>{192, 0, 2,
+		    (uchar)(i + 1)} : v6);
+	    }
+	    ancount = naddrs;
+	}
+    } else if (q.type == 1 || q.type == 28) {
+	if (nm == "tc.test")
+	    rr(an, 1, 60, {192, 0, 2, 7});
+	else if (nm.ends_with(".dom.test"))
+	    rr(an, 1, 60, {192, 0, 2, 5});
+	else
+	    rr(an, q.type, 60, q.type == 1 ? v4 : v6);
+	ancount = 1;
+    }
+    if (nm == "bad.test") {
+	vector<uchar> req(p, p + n);
+
+	out.push_back(build(p, q, rcode, tc, an, ancount, ns, nscount));
+	out.back()[1] ^= 1;				// wrong id
+	req[13] = 'x';
+	out.push_back(build(req.data(), q, rcode, tc, an, ancount, ns,
+	    nscount));					// wrong question
+    }
+    out.push_back(build(p, q, rcode, tc, an, ancount, ns, nscount));
+    if (!tcp && ancount && out.back().size() > (q.opt ? max(q.optsize, 512U) :
+	512U)) {
+	out.back() = build(p, q, rcode, true, {}, 0, ns, nscount);
+	++ntc;
+    }
+    return true;
+}
+
+bool FakeDNS::UDPSock::start(const Sockaddr &sa) {
+#ifdef SO_REUSEPORT
+    if (!open(sa.family()) || !setsockopt(SOL_SOCKET, SO_REUSEPORT, true))
+	return false;
+#endif
+    if (!bind(sa, false) || !blocking(false))
+	return false;
+    readable(onReadable);
+    return true;
+}
+
+void FakeDNS::UDPSock::onReadable(void) {
+    uchar buf[2048];
+    int n;
+    Sockaddr src;
+
+    while ((n = read(buf, sizeof (buf), src)) > 0) {
+	vector<vector<uchar>> out;
+
+	if (srv.handle(buf, (uint)n, false, out))
+	    for (const auto &r : out)
+		(void)write(r.data(), (uint)r.size(), src);
+    }
+    readable(onReadable);
+}
+
+void FakeDNS::TCPListen::onAccept(Socket &sock) {
+    TCPSock *c = new TCPSock(srv, sock);
+
+    c->detach();
+    c->start();
+}
+
+void FakeDNS::TCPSock::start(void) {
+    in.resize(2 + 65535);
+    nodelay(true);
+    readable(onReadable);
+}
+
+// false once the connection is gone or waiting to write more
+bool FakeDNS::TCPSock::flush(void) {
+    int n = 1;
+
+    while (sent < out.size() && (n = write(out.data() + sent, (uint)out.size() -
+	sent)) > 0)
+	sent += (uint)n;
+    if (n < 0) {
+	erase();
+	return false;
+    }
+    if (sent < out.size()) {
+	writeable(onReadable);
+	return false;
+    }
+    out.clear();
+    sent = 0;
+    return true;
+}
+
+void FakeDNS::TCPSock::onReadable(void) {
+    if (!flush())
+	return;
+    for (;;) {
+	const int r = read(in.data() + got, (uint)in.size() - got);
+	uint off = 0;
+
+	if (!r)
+	    break;
+	if (r < 0) {
+	    erase();
+	    return;
+	}
+	got += (uint)r;
+	// one write per read keeps pipelined replies in few segments
+	while (got - off >= 2 && got - off >= 2 + be16(&in[off])) {
+	    const uint len = be16(&in[off]);
+	    vector<vector<uchar>> rs;
+
+	    if (srv.handle(&in[off + 2], len, true, rs)) {
+		for (const auto &rr : rs) {
+		    put16(out, (uint)rr.size());
+		    out.insert(out.end(), rr.begin(), rr.end());
+		}
+	    }
+	    off += 2 + len;
+	}
+	got -= off;
+	memmove(in.data(), in.data() + off, got);
+	if (!flush())
+	    return;
+	if (drained())
+	    break;
+    }
+    readable(onReadable);
+}
+
+class Waiter: public DispatchObj {
+public:
+    explicit Waiter(Dispatcher &d): DispatchObj(d), cv(mtx) {}
+
+    DSP_DECLARE(Waiter, done);
+
+    bool wait(ulong msec = 5000) {
+	const Locker lkr(mtx);
+
+	while (!got)
+	    if (!cv.wait(msec))
+		return got;
+	return true;
+    }
+
+private:
+    Condvar cv;
+    bool got = false;
+    Lock mtx;
+};
+
+void Waiter::done(void) {
+    const Locker lkr(mtx);
+
+    got = true;
+    cv.broadcast();
+}
+
+static Dispatcher *dsp;
+static Resolver *res;
+
+// callbacks touch an object after signalling, so keep them until shutdown
+static deque<unique_ptr<DispatchObj>> kept;
+
+template<class O, class... A>
+static O &keep(A &&...args) {
+    O *p = new O(std::forward<A>(args)...);
+
+    kept.emplace_back(p);
+    return *p;
+}
+
+static ResolverResponse ask(const char *name, DNSType type = DNSType::A,
+    DNSMode mode = DNSMode::UDP, bool fallback = false, Resolver *r = res) {
+    Waiter &w = keep<Waiter>(*dsp);
+    DispatchResolv &dr = keep<DispatchResolv>(*r);
+    ResolverResponse resp;
+
+    dr.query(Waiter::done, w, &resp, mode, name, type, DNSClass::IN,
+	fallback);
+    EXPECT(w.wait());
+    return resp;
+}
+
+static string a_ip(const ResolverResponse &r) {
+    for (const auto &rr : r.answers()) {
+	if (rr.type == DNSType::A && rr.rdata.size() == 4) {
+	    char buf[16];
+
+	    snprintf(buf, sizeof (buf), "%u.%u.%u.%u", rr.rdata[0],
+		rr.rdata[1], rr.rdata[2], rr.rdata[3]);
+	    return buf;
+	}
+    }
+    return {};
+}
+
+static void test_domains(void) {
+    EXPECT(Resolver::domain_to_ace("EXAMPLE.Com") == "example.com");
+    EXPECT(Resolver::domain_to_ace("a.b.") == "a.b.");
+    EXPECT(Resolver::domain_to_ace("_dmarc.a.b") == "_dmarc.a.b");
+    EXPECT(Resolver::domain_to_ace("a..b").empty());
+    EXPECT(Resolver::domain_to_ace("").empty());
+    EXPECT(Resolver::domain_to_ace(string(64, 'a') + ".com").empty());
+    EXPECT(!Resolver::domain_to_ace(string(63, 'a') + ".com").empty());
+    EXPECT(Resolver::domain_to_ace(string(250, 'a') + ".b").empty());
+    EXPECT(Resolver::normalize_domain("A.B") == "a.b");
+#if defined(HAVE_IDN2) || defined(_WIN32)
+    EXPECT(Resolver::domain_to_ace("b\xc3\xbc" "cher.example") ==
+	"xn--bcher-kva.example");
+    EXPECT(Resolver::normalize_domain("XN--BCHER-KVA.example") ==
+	"b\xc3\xbc" "cher.example");
+
+    string longidn;
+
+    for (uint u = 0; u < 5; ++u) {	// 304 UTF-8 bytes, ~150 as ACE
+	for (uint v = 0; v < 20; ++v)
+	    longidn += "\xe6\x97\xa5";
+	longidn += '.';
+    }
+    longidn += "jp";
+    EXPECT(Resolver::domain_to_ace(longidn).starts_with("xn--"));
+#else
+    EXPECT(Resolver::domain_to_ace("b\xc3\xbc" "cher.example").empty());
+#endif
+}
+
+static void test_packets(void) {
+    // pointer loop, truncated name, and a TTL with the high bit set
+    static const uchar loop[] = {0, 1, 0x81, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0xc0,
+	12};
+    static const uchar pkt[] = {0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1,
+	'a', 0, 0, 1, 0, 1, 0xc0, 12, 0, 1, 0, 1, 0xff, 0xff, 0xff, 0xfe, 0, 4,
+	1, 2, 3, 4};
+    const ResolverResponse r1(loop, sizeof (loop));
+    const ResolverResponse r2(pkt, sizeof (pkt));
+    const ResolverResponse r3(pkt, sizeof (pkt) - 1);
+    const ResolverResponse none;
+    const uchar *d = loop + 12;
+    uint at = 0, len = 2;
+    string dom;
+    vector<uchar> big(ResolverResponse::HDRLEN);
+
+    EXPECT(!r1.dn_expand(d, len, dom));
+    EXPECT(r1.answers().empty());
+    EXPECT(!r2.answers().empty());
+    EXPECT(r2.answers().begin()->ttl == 0xfffffffeU);
+    EXPECT(a_ip(r2) == "1.2.3.4");
+    EXPECT(r3.answers().empty());
+    EXPECT(none.rcode() == -1 && !none.tc() && none.istempfail());
+    d = pkt + 12;
+    len = 3;
+    EXPECT(r2.dn_expand(d, len, dom) && dom == "a" && len == 0);
+    // 63 byte labels chained by pointers: d.c.b.a exceeds 255 wire octets
+    for (uchar ch = 'a'; ch <= 'd'; ++ch) {
+	const uint off = (uint)big.size();
+
+	big.push_back(63);
+	big.insert(big.end(), 63, ch);
+	if (ch == 'a') {
+	    big.push_back(0);
+	} else {
+	    big.push_back((uchar)(0xc0 | at >> 8));
+	    big.push_back((uchar)at);
+	}
+	at = off;
+    }
+
+    const ResolverResponse r4(big.data(), (uint)big.size());
+
+    d = big.data() + 143;
+    len = 66;
+    EXPECT(r4.dn_expand(d, len, dom) && dom.size() == 191 && len == 0);
+    d = big.data() + at;
+    len = 66;
+    EXPECT(!r4.dn_expand(d, len, dom) && d == big.data() + at && len == 66);
+}
+
+static bool timed(const tchar *key) {
+    return ranges::any_of(dtiming.snapshot(), [&](const Timing::Row &row) {
+	return row.key == key && row.cnt;
+    });
+}
+
+static void test_basic(void) {
+    ResolverResponse r(ask("a.test"));
+
+    EXPECT(r.rcode() == 0 && a_ip(r) == "192.0.2.1");
+    EXPECT(r.answers().begin()->ttl == 60);
+    r = ask("A.TEST");
+    EXPECT(a_ip(r) == "192.0.2.1");
+    EXPECT(ask("a.test", DNSType::AAAA).answers().begin()->rdata.size() == 16);
+    EXPECT(ask("a..test").err() == EINVAL);
+    EXPECT(ask("cname.test").answers().begin()->type == DNSType::CNAME);
+    EXPECT(timed(T("dns::query(127.0.0.1)")));
+}
+
+static void test_cache(FakeDNS &dns) {
+    constexpr uint N = 8;
+    vector<Waiter *> ws;
+    vector<DispatchResolv *> drs;
+    vector<ResolverResponse> resps(N);
+
+    EXPECT(dns.count("a.test", false, 1) == 1);
+    EXPECT(dns.count("a.test", false, 28) == 1);
+    for (uint i = 0; i < N; ++i) {
+	ws.push_back(&keep<Waiter>(*dsp));
+	drs.push_back(&keep<DispatchResolv>(*res));
+	drs.back()->query(Waiter::done, *ws.back(), &resps[i], DNSMode::UDP,
+	    "slow.test");
+    }
+    for (const auto &w : ws)
+	EXPECT(w->wait());
+    EXPECT(dns.count("slow.test", false) == 1);
+    for (const auto &r : resps)
+	EXPECT(a_ip(r) == "192.0.2.1");
+
+    EXPECT(ask("nx.test").rcode() == 3);
+    EXPECT(ask("nx.test").rcode() == 3);
+    EXPECT(dns.count("nx.test", false) == 1);
+    EXPECT(ask("nodata.test").rcode() == 0);
+    EXPECT(ask("nodata.test").rcode() == 0);
+    EXPECT(dns.count("nodata.test", false) == 1);
+    EXPECT(ask("fail.test").rcode() == 2);
+    EXPECT(ask("fail.test").rcode() == 2);
+    EXPECT(dns.count("fail.test", false) == 2);
+    EXPECT(ask("nxshort.test").rcode() == 3);
+    EXPECT(ask("nxshort.test").rcode() == 3);
+    EXPECT(dns.count("nxshort.test", false) == 1);
+    this_thread::sleep_for(chrono::milliseconds(1300));
+    EXPECT(ask("nxshort.test").rcode() == 3);
+    EXPECT(dns.count("nxshort.test", false) == 2);
+}
+
+// cache hits count against the server whose answer was stored
+static void test_stats(void) {
+    static constexpr string_view sample = "dns_forward_cache_hits_total{"
+	"resolver=\"test\",to=\"127.0.0.1:";
+    PrometheusWriter w("text/plain");
+    size_t at;
+    string prom;
+
+    EXPECT(timed(T("dns::cache(127.0.0.1)")));
+    res->metrics(w);
+    prom = w.finish();
+    EXPECT((at = prom.find(sample)) != string::npos &&
+	(at = prom.find("\"udp\"} ", at)) != string::npos &&
+	prom[at + 7] != '0');
+}
+
+static void test_ttl(FakeDNS &dns, Resolver &plain) {
+    for (const char *nm : {"bigttl.test", "zerottl.test", "partial.test"}) {
+	EXPECT(a_ip(ask(nm)) == "192.0.2.1");
+	EXPECT(a_ip(ask(nm)) == "192.0.2.1");
+	EXPECT(dns.count(nm, false) == 2);
+    }
+    // cached over a second ago so hits count the TTLs down
+    ResolverResponse r(ask("a.test"));
+
+    EXPECT(dns.count("a.test", false, 1) == 1);
+    EXPECT(r.answers().begin()->ttl < 60 && r.answers().begin()->ttl > 50);
+    r = ask("nx.test");
+    EXPECT(dns.count("nx.test", false) == 1);
+    EXPECT(r.authority().begin()->ttl < 30 && r.authority().begin()->ttl > 20);
+    for (uint i = 0; i < 2; ++i)
+	EXPECT(a_ip(ask("nocache.test", DNSType::A, DNSMode::UDP, false,
+	    &plain)) == "192.0.2.1");
+    EXPECT(dns.count("nocache.test", false) == 2);
+}
+
+static void test_network(FakeDNS &dns) {
+    EXPECT(a_ip(ask("drop.test")) == "192.0.2.1");
+    EXPECT(dns.count("drop.test", false) == 2);
+    EXPECT(a_ip(ask("bad.test")) == "192.0.2.1");
+
+    ResolverResponse r(ask("tc.test"));
+
+    EXPECT(r.tc() && r.answers().empty());
+    EXPECT(dns.count("tc.test", true) == 0);
+    r = ask("tc.test", DNSType::A, DNSMode::UDP, true);
+    EXPECT(!r.tc() && a_ip(r) == "192.0.2.7");
+    EXPECT(dns.count("tc.test", true) == 1);
+    // the TCP answer is shared with later UDP queries
+    EXPECT(a_ip(ask("tc.test")) == "192.0.2.7");
+    EXPECT(dns.count("tc.test", false) == 2);
+    EXPECT(a_ip(ask("a2.test", DNSType::A, DNSMode::TCP)) == "192.0.2.1");
+    EXPECT(dns.count("a2.test", true) == 1);
+}
+
+static void test_edns(FakeDNS &dns, Resolver &plain) {
+    EXPECT(a_ip(ask("formerr.test")) == "192.0.2.1");
+    EXPECT(dns.count("formerr.test", false) == 2);
+    EXPECT(a_ip(ask("formerr2.test")) == "192.0.2.1");
+    EXPECT(dns.count("formerr2.test", false) == 1);
+    EXPECT(a_ip(ask("noedns.test", DNSType::A, DNSMode::UDP, false, &plain)) ==
+	"192.0.2.1");
+    for (const auto &s : dns.seen()) {
+	if (s.name == "a.test")
+	    EXPECT(s.opt && s.optsize == 1232);
+	else if (s.name == "noedns.test" || s.name == "formerr2.test")
+	    EXPECT(!s.opt);
+    }
+}
+
+static void test_ids(FakeDNS &dns) {
+    vector<ushort> ids;
+    uint seq = 0;
+
+    for (uint i = 0; i < 20; ++i)
+	(void)ask(("id" + to_string(i) + ".test").c_str());
+    for (const auto &s : dns.seen())
+	if (s.name.starts_with("id"))
+	    ids.push_back(s.id);
+    EXPECT(ids.size() == 20);
+    for (size_t i = 1; i < ids.size(); ++i)
+	seq += ids[i] == (ushort)(ids[i - 1] + 1);
+    EXPECT(seq < 10);
+}
+
+static void test_addr(void) {
+    SockaddrList list;
+    Waiter &w = keep<Waiter>(*dsp);
+    DispatchResolvAddr &ra = keep<DispatchResolvAddr>(*res);
+
+    ra.lookup(Waiter::done, w, list, "a.test", 25);
+    EXPECT(w.wait() && ra.err() == 0);
+
+    vector<tstring> ips;
+
+    for (const auto &n : list) {
+	ips.push_back(n.val.ip());
+	EXPECT(n.val.port() == 25 && n.val.requestedhost() == T("a.test"));
+    }
+    EXPECT(ips.size() == 2 && ips[0] == T("192.0.2.1") &&
+	ips[1] == T("2001:db8::1"));
+
+    Waiter &w2 = keep<Waiter>(*dsp);
+
+    ra.lookup(Waiter::done, w2, list, "nx.test", 25);
+    EXPECT(w2.wait() && ra.err() == ENOENT && list.empty());
+
+    Waiter &w3 = keep<Waiter>(*dsp);
+
+    ra.lookup(Waiter::done, w3, list, "127.0.0.9", 80);
+    EXPECT(w3.wait() && ra.err() == 0 &&
+	list.peek()->val.ip() == T("127.0.0.9") &&
+	list.peek()->val.port() == 80);
+
+    Waiter &w4 = keep<Waiter>(*dsp);
+
+    ra.lookup(Waiter::done, w4, list, "MyHost.test", 80);
+    EXPECT(w4.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+	T("192.0.2.99"));
+
+    // one dot meets ndots=1 so is tried first, then each search domain
+    Waiter &w5 = keep<Waiter>(*dsp);
+
+    ra.lookup(Waiter::done, w5, list, "x", 80);
+    EXPECT(w5.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+	T("192.0.2.5"));
+
+    Waiter &w6 = keep<Waiter>(*dsp);
+
+    ra.lookup(Waiter::done, w6, list, "2001:db8::7", 80);
+    EXPECT(w6.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+	T("2001:db8::7") && list.peek()->val.port() == 80);
+
+    Waiter &w7 = keep<Waiter>(*dsp);
+
+    ra.lookup(Waiter::done, w7, list, "myhost6.test", 80);
+    EXPECT(w7.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+	T("2001:db8::99") && list.peek()->val.port() == 80);
+
+    // an invalid hosts address is skipped, so DNS answers
+    Waiter &w8 = keep<Waiter>(*dsp);
+
+    ra.lookup(Waiter::done, w8, list, "badip.test", 80);
+    EXPECT(w8.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+	T("192.0.2.1"));
+}
+
+static int unit(void) {
+    Config cfg;
+    Dispatcher d(cfg);
+    FakeDNS dns(d);
+    const tstring hosts(T("dnstest.hosts"));
+    tchar port[8];
+
+    if (!d.start(4)) {
+	tcerr << T("dnstest: unable to start dispatcher") << endl;
+	return 1;
+    }
+    if (!dns.start()) {
+	tcerr << T("dnstest: unable to start nameserver") << endl;
+	return 1;
+    }
+    ofstream(hosts.c_str()) << "192.0.2.99 myhost.test alias.test\n"
+	"2001:db8::99 myhost6.test\n300.0.0.1 badip.test\n";
+    to_str(port, port + std::size(port), dns.port());
+    const tstring ns(tstring(T("127.0.0.1:")) + port);
+    for (const tchar *sect : {T("dns.resolver.test"),
+	T("dns.resolver.plain")}) {
+	cfg.set(T("nameservers"), ns.c_str(), sect);
+	cfg.set(T("retransmit"), 0.3, sect);
+	cfg.set(T("search"), T("dom.test"), sect);
+    }
+    cfg.set(T("hosts"), hosts.c_str(), T("dns.resolver.test"));
+    cfg.set(T("hosts"), T(""), T("dns.resolver.plain"));
+    cfg.set(T("cachetime"), 0.0, T("dns.resolver.plain"));
+    cfg.set(T("edns"), false, T("dns.resolver.plain"));
+    Resolver plain, resolver;
+
+    dsp = &d;
+    res = &resolver;
+    resolver.init(d, T("test"));
+    plain.init(d, T("plain"));
+    resolver.refresh();
+    plain.refresh();
+    test_domains();
+    test_packets();
+    test_basic();
+    test_cache(dns);
+    test_stats();
+    test_ttl(dns, plain);
+    test_network(dns);
+    test_edns(dns, plain);
+    test_ids(dns);
+    test_addr();
+    d.stop();
+    kept.clear();
+    (void)tunlink(hosts.c_str());
+    if (!fails)
+	tcout << T("dnstest: ok") << endl;
+    return fails != 0;
+}
+
+static atomic loops(LLONG_MAX);
+static atomic_bool qflag;
+static TestStats stats;
+static atomic<uint> seqno;
+static bool idn;
+static DNSType qtype = DNSType::A;
+static uint naddrs = 1;
+
+static inline bool loop_exit(void) {
+    return loops.fetch_sub(1, memory_order_relaxed) <= 0 || qflag;
+}
+
+class LoadClient: public DispatchTimer {
+public:
+    LoadClient(Dispatcher &d, Resolver &r, DNSMode m, ulong w):
+	DispatchTimer(d), dr(*this, r), mode(m), wait(w) {}
+
+    void run(ulong msec) { timeout(start, msec); }
+
+private:
+    DSP_DECLARE(LoadClient, done);
+    DSP_DECLARE(LoadClient, start);
+
+    usec_t begin = 0;
+    DispatchResolv dr;
+    DNSMode mode;
+    ResolverResponse resp;
+    ulong wait;
+};
+
+void LoadClient::start(void) {
+    if (loop_exit())
+	return;
+    const string name(string(idn ? "b\xc3\xbc" : "h") + to_string(
+	seqno.fetch_add(1, memory_order_relaxed)) + ".load.test");
+
+    begin = uticks();
+    dr.query(done, *this, &resp, mode, name, qtype, DNSClass::IN,
+	true);
+}
+
+void LoadClient::done(void) {
+    uint n = 0;
+
+    for (const auto &rr : resp.answers())
+	n += rr.type == qtype;
+    if (!resp.err() && !resp.rcode() && !resp.tc() && n == (qtype ==
+	DNSType::A || qtype == DNSType::AAAA ? naddrs : 0)) {
+	stats.success(uticks() - begin);
+    } else {
+	stats.error();
+	dloge(T("query err="), resp.err(), T("rcode="), resp.rcode(), T("tc="),
+	    resp.tc(), T("answers="), n);
+    }
+    if (wait)
+	timeout(start, wait);
+    else
+	start();
+}
+
+static void signal_handler(int) { qflag = true; }
+
+static int usage(void) {
+    tcerr << T("Usage: dnstest\n")
+	T("\t[-c]\n")
+	T("\t[-d delay]\n")
+	T("\t[-e queries]\n")
+	T("\t[-edns size]\n")
+	T("\t[-h host[:port]]\n")
+	T("\t[-idn]\n")
+	T("\t[-l loops]\n")
+	T("\t[-m udp|tcp]\n")
+	T("\t[-n addrs]\n")
+	T("\t[-p threads]\n")
+	T("\t[-r a|aaaa|cname|mx|ns|ptr|soa|txt]\n")
+	T("\t[-s]\n")
+	T("\t[-t timeout]\n")
+	T("\t[-u]\n")
+	T("\t[-v*]\n")
+	T("\t[-w wait]") << endl;
+    return 1;
+}
+
+int tmain(int argc, const tchar * const argv[]) {
+    bool client = true, server = true;
+    ulong delay = 0, tmt = 10000, wait = 0;
+    uint ednssize = 1232, sockets = 20, threads = 4;
+    Config cfg;
+    Dispatcher d(cfg);
+    FakeDNS dns(d);
+    const tchar *host = nullptr;
+    int i;
+    DNSMode mode = DNSMode::UDP;
+    Sockaddr sa;
+
+    for (i = 1; i < argc; i++) {
+	if (!tstricmp(argv[i], T("-c"))) {
+	    server = false;
+	} else if (!tstricmp(argv[i], T("-d")) && i + 1 < argc) {
+	    delay = tstrtoul(argv[++i], nullptr, 10);
+	} else if (!tstricmp(argv[i], T("-e")) && i + 1 < argc) {
+	    sockets = (uint)tstrtoul(argv[++i], nullptr, 10);
+	} else if (!tstricmp(argv[i], T("-edns")) && i + 1 < argc) {
+	    ednssize = (uint)tstrtoul(argv[++i], nullptr, 10);
+	} else if (!tstricmp(argv[i], T("-h")) && i + 1 < argc) {
+	    host = argv[++i];
+	} else if (!tstricmp(argv[i], T("-idn"))) {
+	    idn = true;
+	} else if (!tstricmp(argv[i], T("-l")) && i + 1 < argc) {
+	    loops = atoi<llong>(argv[++i]);
+	} else if (!tstricmp(argv[i], T("-m")) && i + 1 < argc) {
+	    const tchar *m = argv[++i];
+
+	    if (!tstricmp(m, T("tcp")))
+		mode = DNSMode::TCP;
+	    else if (tstricmp(m, T("udp")))
+		return usage();
+	} else if (!tstricmp(argv[i], T("-n")) && i + 1 < argc) {
+	    naddrs = (uint)tstrtoul(argv[++i], nullptr, 10);
+	} else if (!tstricmp(argv[i], T("-p")) && i + 1 < argc) {
+	    threads = (uint)tstrtoul(argv[++i], nullptr, 10);
+	} else if (!tstricmp(argv[i], T("-r")) && i + 1 < argc) {
+	    static const pair<const tchar *, DNSType> types[] = {
+		{T("a"), DNSType::A}, {T("aaaa"), DNSType::AAAA},
+		{T("cname"), DNSType::CNAME}, {T("mx"), DNSType::MX},
+		{T("ns"), DNSType::NS}, {T("ptr"), DNSType::PTR},
+		{T("soa"), DNSType::SOA}, {T("txt"), DNSType::TXT}
+	    };
+	    const auto *it = ranges::find_if(types, [&](const auto &t) {
+		return !tstricmp(t.first, argv[i + 1]);
+	    });
+
+	    if (it == ranges::end(types))
+		return usage();
+	    qtype = it->second;
+	    ++i;
+	} else if (!tstricmp(argv[i], T("-s"))) {
+	    client = false;
+	} else if (!tstricmp(argv[i], T("-t")) && i + 1 < argc) {
+	    tmt = tstrtoul(argv[++i], nullptr, 10);
+	} else if (!tstricmp(argv[i], T("-u"))) {
+	    return unit();
+	} else if (!tstricmp(argv[i], T("-v"))) {
+	    dlog.level(dlog.level() >= Log::Debug ? Log::Trace : Log::Debug);
+	} else if (!tstricmp(argv[i], T("-w")) && i + 1 < argc) {
+	    wait = tstrtoul(argv[++i], nullptr, 10);
+	} else {
+	    return usage();
+	}
+    }
+    if (naddrs < 1 || naddrs > 100 || ednssize > 4096 || !sockets ||
+	!threads) {
+	tcerr << T("dnstest: invalid -n, -edns, -e or -p") << endl;
+	return 1;
+    }
+#if !defined(HAVE_IDN2) && !defined(_WIN32)
+    if (idn) {
+	tcerr << T("dnstest: -idn requires idn2") << endl;
+	return 1;
+    }
+#endif
+    if (!server && !host) {
+	tcerr << T("dnstest: -c requires -h") << endl;
+	return 1;
+    }
+    if (!sa.set(host ? host : T("127.0.0.1:5353"), Sockaddr::UDP)) {
+	tcerr << T("dnstest: unknown host ") << host << endl;
+	return 1;
+    }
+    signal(SIGINT, signal_handler);
+    setlimits();
+    if (dlog.level() >= Log::Debug)
+	dlog.buffer(true);
+    if (!d.start(threads, 32 * 1024)) {
+	tcerr << T("dnstest: unable to start dispatcher") << endl;
+	return 1;
+    }
+    if (server) {
+	dns.naddrs = naddrs;
+	dns.udpsockets = min(threads, 4U);
+	dns.logging = false;
+	if (!dns.start(sa.ip().c_str(), client && !host ? (ushort)0 :
+	    sa.port())) {
+	    tcerr << T("dnstest: unable to listen on ") << sa.str() << endl;
+	    return 1;
+	}
+	if (client && !host)
+	    sa.port(dns.port());
+    }
+    if (!client) {
+	tcout << T("dnstest: listening on ") << sa.str() << endl;
+	while (!qflag)
+	    usleep(100 * 1000);
+	d.stop();
+	tcout << T("queries=") << dns.queries() << T(" truncated=") <<
+	    dns.truncs() << endl;
+	return -1;
+    }
+
+    const tchar *sect = T("dns.resolver.load");
+    tchar port[8];
+
+    to_str(port, port + std::size(port), sa.port());
+    const tstring ns(sa.ip() + T(":") + port);
+
+    cfg.set(T("nameservers"), ns.c_str(), sect);
+    cfg.set(T("hosts"), T(""), sect);
+    cfg.set(T("timeout"), (double)tmt / 1000.0, sect);
+    cfg.set(T("edns"), ednssize != 0, sect);
+    if (ednssize)
+	cfg.set(T("ednssize"), (double)ednssize, sect);
+    cfg.set(T("cachetime"), 0.0, sect);
+    cfg.set(T("udpsockets"), (double)threads, sect);
+    cfg.set(T("tcpsockets"), (double)threads, sect);
+
+    Resolver resolver;
+
+    resolver.init(d, T("load"));
+    resolver.refresh();
+    dlogi(Log::mod(T("dns")), Log::cmd(T("dnstest")), Log::kv(T("addr"), ns),
+	Log::kv(T("mode"), mode == DNSMode::TCP ? T("tcp") : T("udp")),
+	Log::kv(T("addrs"), naddrs), Log::kv(T("edns"), ednssize));
+    dlog.flush();
+
+    vector<unique_ptr<LoadClient>> clients;
+
+    for (uint u = 0; u < sockets; u++) {
+	clients.emplace_back(new LoadClient(d, resolver, mode, wait));
+	clients.back()->run(u * max(delay, wait / sockets));
+    }
+    Thread::MainThread.priority(10);
+    stats.start();
+    do {
+	if (d.waitForMain(1000))
+	    break;
+	stats.print(!qflag && loops.load(memory_order_relaxed) <= 0);
+    } while (loops.load() > 0 && !qflag);
+    d.stop();
+    stats.print(true);
+    clients.clear();
+    if (server)
+	tcout << T("queries=") << dns.queries() << T(" truncated=") <<
+	    dns.truncs() << endl;
+    return qflag ? -1 : stats.failed() ? 1 : 0;
+}

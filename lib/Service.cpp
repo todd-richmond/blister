@@ -1358,17 +1358,14 @@ int Service::execute(int argc, const tchar * const *argv) {
     } else if (tstreq(cmd, T("abort")) || tstreq(cmd, T("kill"))) {
 	ret = !abort();
     } else if (tstreq(cmd, T("help")) || tstreq(cmd, T("?"))) {
-	tcout << T("usage:\t") << name << endl <<
-	    T("\t[--console|--daemon] [--installdir dir] [--logfile file]") <<
-	    endl << T("\t[--outfile file] [--lockfile file]") << endl <<
-	    T("\tcondrestart|restart|start [args]") << endl <<
-	    T("\thelp") << endl <<
-	    T("\tinstall [description [dependencies]]") << endl <<
-	    T("\tkill") << endl << T("\tpause") << endl <<
-	    T("\trefresh") << endl << T("\tresume") << endl <<
-	    T("\troll") << endl << T("\tstate") << endl <<
-	    T("\tstatus") << endl << T("\tstop") << endl <<
-	    T("\tuninstall") << endl << T("\tversion") << endl << endl;
+	tcout << T("usage:\t") << name << T("\n"
+	    "\t[--console|--daemon] [--installdir dir] [--logfile file]\n"
+	    "\t[--outfile file] [--lockfile file]\n"
+	    "\tcondrestart|restart|start [args]\n"
+	    "\thelp\n"
+	    "\tinstall [description [dependencies]]\n"
+	    "\tkill\n\tpause\n\trefresh\n\tresume\n\troll\n\tstate\n"
+	    "\tstatus\n\tstop\n\tuninstall\n\tversion\n") << endl;
     } else if (tstreq(cmd, T("pause")) || tstreq(cmd, T("suspend"))) {
 	ret = !pause();
     } else if (tstreq(cmd, T("refresh")) || tstreq(cmd, T("reload"))) {

@@ -126,7 +126,8 @@ private:
     bool implicit = false;
 };
 
-// AsyncHTTPClient with TLS at connect for tls(true) or sect.tls.enable
+// AsyncHTTPClient with TLS at connect for tls(true) or sect.tls.enable. URL
+// constructors default to TLS for https
 class BLISTERTLS AsyncHTTPTLSClient: public AsyncHTTPClient {
 public:
     AsyncHTTPTLSClient(Dispatcher &d, const Sockaddr &sa, Timing *tm = nullptr,
@@ -135,9 +136,16 @@ public:
     AsyncHTTPTLSClient(DispatchObj &parent, const Sockaddr &sa, Timing *tm =
 	nullptr, TLSContext &ctx = TLSContext::client()):
 	AsyncHTTPClient(parent, sa, tm), tctx(ctx) {}
+    AsyncHTTPTLSClient(Dispatcher &d, Resolver &r, const URL &url, Timing *tm =
+	nullptr, TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(d, r,
+	url, tm), tctx(ctx), implicit(url.prot() == T("https")) {}
+    AsyncHTTPTLSClient(DispatchObj &parent, Resolver &r, const URL &url,
+	Timing *tm = nullptr, TLSContext &ctx = TLSContext::client()):
+	AsyncHTTPClient(parent, r, url, tm), tctx(ctx),
+	implicit(url.prot() == T("https")) {}
 
     void configure(const Config &cfg, const tchar *sect) {
-	implicit = cfg.get(T("tls.enable"), false, sect);
+	implicit = cfg.get(T("tls.enable"), implicit, sect);
     }
     // TLS for later connects
     void tls(bool on) { implicit = on; }

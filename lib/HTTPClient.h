@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 #include "Dispatch.h"
+#include "Resolver.h"
 #include "Timing.h"
 
 #ifdef _WIN32
@@ -142,6 +143,7 @@ protected:
     bool buildreq(string &out, const tchar *op, const tchar *path,
 	string_view host, bool keep, const void *data, ulong &datasz);
     static string hosthdr(const Sockaddr &sa);
+    static string hosthdr(const tstring &name, const URL &url);
     static bool idempotent(const tchar *op);
 
     // result capacity for need bytes + NUL: exact when the length is known
@@ -243,8 +245,7 @@ public:
 	os << hc.sts << '\n';
 	for (const auto &[key, value] : hc.responses())
 	    os << key << ": " << value << '\n';
-	os.write(achartotchar(hc.data()), (streamsize)hc.sz);
-	os << '\n';
+	os << astringtotstring(string_view(hc.data(), hc.sz)) << '\n';
 	return os;
     }
 
@@ -388,7 +389,15 @@ public:
 	AsyncHTTPClient(new IOSocket(d, *this), sa, tm) {}
     AsyncHTTPClient(DispatchObj &parent, const Sockaddr &sa, Timing *tm =
 	nullptr): AsyncHTTPClient(new IOSocket(parent, *this), sa, tm) {}
+    // resolves url's host for every connection; address() is only valid in
+    // the group's callbacks. TLS needs AsyncHTTPTLSClient
+    AsyncHTTPClient(Dispatcher &d, Resolver &r, const URL &url, Timing *tm =
+	nullptr): AsyncHTTPClient(new IOSocket(d, *this), r, url, tm) {}
+    AsyncHTTPClient(DispatchObj &parent, Resolver &r, const URL &url,
+	Timing *tm = nullptr): AsyncHTTPClient(new IOSocket(parent, *this), r,
+	url, tm) {}
     virtual ~AsyncHTTPClient() {
+	dns.reset();
 	intake.erase();
 	sock.erase();
     }
@@ -409,7 +418,7 @@ protected:
     // install a layer such as TLS on each new connection before its handshake
     virtual bool onconnect(Socket &s) { (void)s; return true; }
 
-    const Sockaddr addr;
+    Sockaddr addr;
 
 private:
     class IOSocket: public DispatchClientSocket {
@@ -437,12 +446,14 @@ private:
 	    DispatchObj(child, parent), client(c) {}
 
 	DSP_DECLARE(Intake, drain) { client.drain(); }
+	DSP_DECLARE(Intake, resolved) { client.resolved(); }
 
     private:
 	AsyncHTTPClient &client;
     };
 
     AsyncHTTPClient(IOSocket *s, const Sockaddr &sa, Timing *tm);
+    AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url, Timing *tm);
 
     // Retry: resend requests sent once, Resend: resend all unanswered
     enum class Down { Fail, Retry, Resend };
@@ -463,15 +474,22 @@ private:
     void enqueue(Request &r);
     void grown(void);
     void io(bool event = true);
+    void keys(const tstring &id);
     void opened(void);
+    void resolved(void);
     void shake(void);
     void submit(Request &r);
+    // A-label for DNS, Host and SNI; empty if invalid
+    static tstring hostname(const URL &url);
 
+    const tstring name;
     const string host;
+    SockaddrList addrs;
     tstring ckey;
     atomic<ulong> connects = 0;
     timing_t cstart = 0;
     atomic<uint> cto = 30 * 1000;
+    unique_ptr<DispatchResolvAddr> dns;
     bool growing = false, inreserve = false;
     vector<Request *> batch, inbox;
     atomic<DispatchObj *> incall = nullptr;
@@ -479,6 +497,7 @@ private:
     Intake &intake;
     HTTPParser<IOSocket> parser;
     atomic<uint> pending = 1;
+    ushort port = 0;
     atomic<ulong> requests = 0;
     tstring rkey;
     deque<Request *> rq;

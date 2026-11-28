@@ -177,6 +177,29 @@ tstring Sockaddr::ip(void) const {
     return {};
 }
 
+bool Sockaddr::ip(const tchar *s) {
+    uchar buf[sizeof (in6_addr)];
+    const bool v6 = tstrchr(s, ':') != nullptr;
+
+    return inet_pton(v6 ? AF_INET6 : AF_INET, tchartoachar(s), buf) == 1 &&
+	ip(span(buf, v6 ? sizeof (in6_addr) : sizeof (in_addr)));
+}
+
+bool Sockaddr::ip(span<const uchar> a) {
+    const ushort p = port();
+
+    if (a.size() != sizeof (in_addr) && a.size() != sizeof (in6_addr))
+	return false;
+    clear();
+    family((sa_family_t)(a.size() == sizeof (in_addr) ? AF_INET : AF_INET6));
+#ifdef BSD_BASE
+    addr.sa.sa_len = (uint8_t)size(family());
+#endif
+    memcpy((void *)address(), a.data(), a.size());	// NOSONAR
+    port(p);
+    return true;
+}
+
 ushort Sockaddr::port(void) const {
     switch (family()) {
     case AF_INET: return htons(addr.sa4.sin_port);
