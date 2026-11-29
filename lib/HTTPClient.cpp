@@ -260,10 +260,10 @@ string HTTPResponse::hosthdr(const Sockaddr &sa) {
 string HTTPResponse::hosthdr(const tstring &name, const URL &url) {
     string host(tstringtoastring(name));
 
-    if (host.find(':') != string::npos)
-	host = '[' + host + ']';
+    if (host.contains(':'))
+	host = format("[{}]", host);
     if (url.port() != (url.prot() == T("https") ? 443 : 80))
-	host += ':' + to_string((uint)url.port());
+	host += format(":{}", (uint)url.port());
     return host;
 }
 

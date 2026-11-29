@@ -64,7 +64,7 @@ static __forceinline uint be32(const uchar *p) {
 ResolverResponse::ResolverResponse(const void *data, uint size): len(size) {
     auto p = make_shared_for_overwrite<uchar[]>(size);
 
-    memcpy(p.get(), data, size);
+    ranges::copy_n(static_cast<const uchar *>(data), size, p.get());
     buf = std::move(p);
 }
 
@@ -155,7 +155,7 @@ bool ResolverResponse::dn_expand(const uchar *&data, uint &length, string
 		domain += (char)('0' + ch % 100 / 10);
 		domain += (char)('0' + ch % 10);
 	    } else {
-		if (strchr("\"';\\@$.", ch))
+		if (string_view(R"("';\@$.)").contains((char)ch))
 		    domain += '\\';
 		domain += (char)ch;
 	    }
@@ -304,10 +304,10 @@ bool Resolver::Query::set(string_view qname, DNSType type, DNSClass cls,
     if (rc)
 	return false;
     p = buf + HDRLEN + n;
-    p[0] = (uchar)((ushort)type >> 8);
-    p[1] = (uchar)type;
-    p[2] = (uchar)((ushort)cls >> 8);
-    p[3] = (uchar)cls;
+    p[0] = (uchar)(to_underlying(type) >> 8);
+    p[1] = (uchar)to_underlying(type);
+    p[2] = (uchar)(to_underlying(cls) >> 8);
+    p[3] = (uchar)to_underlying(cls);
     finish(HDRLEN + n + 4, optsize);
     return true;
 }
@@ -781,7 +781,8 @@ private:
 
 class Resolver::Impl: nocopy {
 public:
-    using HostMap = unordered_map<string, vector<Sockaddr>>;
+    using HostMap = unordered_map<string, vector<Sockaddr>, strhash,
+	    equal_to<>>;
 
     Impl(Dispatcher &d, const tstring &n): name(n), section(T("dns.resolver.") +
 	n), tcp(lock, d, section, true), udp(lock, d, section, false) {
@@ -1154,9 +1155,9 @@ void Resolver::Mux::failConn(Conn &c, int err, uint part) {
     const usec_t now = uticks();
 
     c.reset(part);
-    for (auto &p : pending)
-	if (p.second.tried[0] == &c && c.part(p.first) == part)
-	    mine.push_back(&p.second);
+    for (auto &[id, req] : pending)
+	if (req.tried[0] == &c && c.part(id) == part)
+	    mine.push_back(&req);
     if (!tcp || !mine.empty())			// idle TCP closes are normal
 	adjustWeight(c, retransmit, nullptr, err, now);
     for (MuxReq *req : mine) {
@@ -1170,8 +1171,8 @@ void Resolver::Mux::failConn(Conn &c, int err, uint part) {
 	}
     }
     lkr.unlock();
-    for (const auto &f : failed)
-	sink.onError(f.first, f.second);
+    for (const auto &[id, rv] : failed)
+	sink.onError(id, rv);
 }
 
 void Resolver::Mux::onReply(Conn &c, const uchar *p, uint n) {
@@ -1255,8 +1256,8 @@ void Resolver::Mux::onTimeout(void) {
 	timeout(onTimeout, (ulong)((retries.front().due - now + 999) / 1000));
     }
     lkr.unlock();
-    for (const auto &f : failed)
-	sink.onError(f.first, f.second);
+    for (const auto &[id, rv] : failed)
+	sink.onError(id, rv);
 }
 
 // prefers servers this request hasn't used, weighted by speed
@@ -1265,7 +1266,7 @@ Resolver::Mux::Conn *Resolver::Mux::pick(MuxReq &req, usec_t now, int &err) {
     double total = 0.0;
     int lruslot = -1;
 
-    for (auto &c : conns) {
+    for (const auto &c : conns) {
 	if (!usable(*c, now, err))
 	    continue;
 	const int s = req.slot(c.get());
@@ -1284,7 +1285,7 @@ Resolver::Mux::Conn *Resolver::Mux::pick(MuxReq &req, usec_t now, int &err) {
 	rng ^= rng << 25;
 	rng ^= rng >> 27;
 	r = (double)(rng * 0x2545F4914F6CDD1DULL >> 11) * 0x1.0p-53 * total;
-	for (auto &c : conns) {
+	for (const auto &c : conns) {
 	    if (!usable(*c, now, err) || req.slot(c.get()) >= 0)
 		continue;
 	    pick = c.get();
@@ -1391,7 +1392,7 @@ void Resolver::Cache::query(DispatchResolv &dr, const Query &q) {
 		return;
 	    }
 	}
-	node = &*it;
+	node = to_address(it);
     }
     ++queries;
     if (idmap.size() + direct.size() >= 0xff00) {
@@ -1494,8 +1495,8 @@ uint Resolver::Cache::lifetime(const ResolverResponse &resp) const {
     }
     for (const auto &rr : resp.authority())
 	if (rr.type == DNSType::SOA && rr.rdata.size() >= 22)
-	    t = min({t, ttl(rr.ttl), ttl(be32(rr.rdata.data() +
-		rr.rdata.size() - 4))});
+	    t = min(min(t, ttl(rr.ttl)),
+		ttl(be32(rr.rdata.data() + rr.rdata.size() - 4)));
     if (!t || t == UINT_MAX)
 	return 0;
     return max(min(t, n ? maxttl : negttl), minttl);

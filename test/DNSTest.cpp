@@ -17,6 +17,7 @@
 
 #include "stdapi.h"
 #include <fstream>
+#include <source_location>
 #include "Config.h"
 #include "Dispatch.h"
 #include "HTTPServer.h"
@@ -26,13 +27,13 @@
 
 static int fails;
 
-#define EXPECT(c) \
-    do { \
-	if (!(c)) { \
-	    ++fails; \
-	    tcerr << T("dnstest:") << __LINE__ << T(": ") << T(#c) << endl; \
-	} \
-    } while (false)
+static void expect(bool ok,
+    source_location loc = source_location::current()) {
+    if (!ok) {
+	++fails;
+	tcerr << T("dnstest:") << loc.line() << T(": check failed") << endl;
+    }
+}
 
 static uint be16(const uchar *p) { return (uint)(p[0] << 8 | p[1]); }
 
@@ -91,12 +92,18 @@ public:
 
     explicit FakeDNS(Dispatcher &d): dsp(d) {}
 
+    void configure(uint addrs, uint sockets, bool logq) {
+	logging = logq;
+	naddrs = addrs;
+	udpsockets = sockets;
+    }
     uint count(const string &name, bool tcp, ushort type = 0) {
 	const Locker lkr(mtx);
 	uint n = 0;
 
 	for (const Seen &s : log)
-	    n += s.name == name && s.tcp == tcp && (!type || s.type == type);
+	    if (s.name == name && s.tcp == tcp && (!type || s.type == type))
+		++n;
 	return n;
     }
     ushort port(void) const { return portno; }
@@ -107,6 +114,7 @@ public:
 	return log;
     }
     bool start(const tchar *host = T("127.0.0.1"), ushort port = 0);
+    uint truncs(void) const { return ntc; }
 
 private:
     class TCPListen: public DispatchListenSocket {
@@ -169,18 +177,14 @@ private:
     uint drops = 0;
     Dispatcher &dsp;
     vector<Seen> log;
+    bool logging = true;
     TCPListen lsn{*this};
     Lock mtx;
-    ushort portno = 0;
-    vector<unique_ptr<UDPSock>> udps;
-
-public:
-    uint naddrs = 1, udpsockets = 4;
-    bool logging = true;
-    uint truncs(void) const { return ntc; }
-
-private:
+    uint naddrs = 1;
     atomic<uint> nq = 0, ntc = 0;
+    ushort portno = 0;
+    uint udpsockets = 4;
+    vector<unique_ptr<UDPSock>> udps;
 };
 
 bool FakeDNS::start(const tchar *host, ushort port) {
@@ -259,7 +263,7 @@ bool FakeDNS::handle(const uchar *p, uint n, bool tcp,
 	const Locker lkr(mtx);
 
 	if (logging)
-	    log.push_back({q.name, q.optsize, q.id, q.type, q.opt, tcp});
+	    log.emplace_back(q.name, q.optsize, q.id, q.type, q.opt, tcp);
 	drop = q.name == "drop.test" && ++drops == 1;
     }
     const string &nm = q.name;
@@ -483,7 +487,7 @@ static ResolverResponse ask(const char *name, DNSType type = DNSType::A,
 
     dr.query(Waiter::done, w, &resp, mode, name, type, DNSClass::INTERNET,
 	fallback);
-    EXPECT(w.wait());
+    expect(w.wait());
     return resp;
 }
 
@@ -501,19 +505,19 @@ static string a_ip(const ResolverResponse &r) {
 }
 
 static void test_domains(void) {
-    EXPECT(Resolver::domain_to_ace("EXAMPLE.Com") == "example.com");
-    EXPECT(Resolver::domain_to_ace("a.b.") == "a.b.");
-    EXPECT(Resolver::domain_to_ace("_dmarc.a.b") == "_dmarc.a.b");
-    EXPECT(Resolver::domain_to_ace("a..b").empty());
-    EXPECT(Resolver::domain_to_ace("").empty());
-    EXPECT(Resolver::domain_to_ace(string(64, 'a') + ".com").empty());
-    EXPECT(!Resolver::domain_to_ace(string(63, 'a') + ".com").empty());
-    EXPECT(Resolver::domain_to_ace(string(250, 'a') + ".b").empty());
-    EXPECT(Resolver::normalize_domain("A.B") == "a.b");
+    expect(Resolver::domain_to_ace("EXAMPLE.Com") == "example.com");
+    expect(Resolver::domain_to_ace("a.b.") == "a.b.");
+    expect(Resolver::domain_to_ace("_dmarc.a.b") == "_dmarc.a.b");
+    expect(Resolver::domain_to_ace("a..b").empty());
+    expect(Resolver::domain_to_ace("").empty());
+    expect(Resolver::domain_to_ace(string(64, 'a') + ".com").empty());
+    expect(!Resolver::domain_to_ace(string(63, 'a') + ".com").empty());
+    expect(Resolver::domain_to_ace(string(250, 'a') + ".b").empty());
+    expect(Resolver::normalize_domain("A.B") == "a.b");
 #if defined(HAVE_IDN2) || defined(_WIN32)
-    EXPECT(Resolver::domain_to_ace("b\xc3\xbc" "cher.example") ==
+    expect(Resolver::domain_to_ace("b\xc3\xbc" "cher.example") ==
 	"xn--bcher-kva.example");
-    EXPECT(Resolver::normalize_domain("XN--BCHER-KVA.example") ==
+    expect(Resolver::normalize_domain("XN--BCHER-KVA.example") ==
 	"b\xc3\xbc" "cher.example");
 
     string longidn;
@@ -524,9 +528,9 @@ static void test_domains(void) {
 	longidn += '.';
     }
     longidn += "jp";
-    EXPECT(Resolver::domain_to_ace(longidn).starts_with("xn--"));
+    expect(Resolver::domain_to_ace(longidn).starts_with("xn--"));
 #else
-    EXPECT(Resolver::domain_to_ace("b\xc3\xbc" "cher.example").empty());
+    expect(Resolver::domain_to_ace("b\xc3\xbc" "cher.example").empty());
 #endif
 }
 
@@ -546,16 +550,16 @@ static void test_packets(void) {
     string dom;
     vector<uchar> big(ResolverResponse::HDRLEN);
 
-    EXPECT(!r1.dn_expand(d, len, dom));
-    EXPECT(r1.answers().empty());
-    EXPECT(!r2.answers().empty());
-    EXPECT(r2.answers().begin()->ttl == 0xfffffffeU);
-    EXPECT(a_ip(r2) == "1.2.3.4");
-    EXPECT(r3.answers().empty());
-    EXPECT(none.rcode() == -1 && !none.tc() && none.istempfail());
+    expect(!r1.dn_expand(d, len, dom));
+    expect(r1.answers().empty());
+    expect(!r2.answers().empty());
+    expect(r2.answers().begin()->ttl == 0xfffffffeU);
+    expect(a_ip(r2) == "1.2.3.4");
+    expect(r3.answers().empty());
+    expect(none.rcode() == -1 && !none.tc() && none.istempfail());
     d = pkt + 12;
     len = 3;
-    EXPECT(r2.dn_expand(d, len, dom) && dom == "a" && len == 0);
+    expect(r2.dn_expand(d, len, dom) && dom == "a" && len == 0);
     // 63 byte labels chained by pointers: d.c.b.a exceeds 255 wire octets
     for (uchar ch = 'a'; ch <= 'd'; ++ch) {
 	const uint off = (uint)big.size();
@@ -575,10 +579,10 @@ static void test_packets(void) {
 
     d = big.data() + 143;
     len = 66;
-    EXPECT(r4.dn_expand(d, len, dom) && dom.size() == 191 && len == 0);
+    expect(r4.dn_expand(d, len, dom) && dom.size() == 191 && len == 0);
     d = big.data() + at;
     len = 66;
-    EXPECT(!r4.dn_expand(d, len, dom) && d == big.data() + at && len == 66);
+    expect(!r4.dn_expand(d, len, dom) && d == big.data() + at && len == 66);
 }
 
 static bool timed(const tchar *key) {
@@ -590,14 +594,14 @@ static bool timed(const tchar *key) {
 static void test_basic(void) {
     ResolverResponse r(ask("a.test"));
 
-    EXPECT(r.rcode() == 0 && a_ip(r) == "192.0.2.1");
-    EXPECT(r.answers().begin()->ttl == 60);
+    expect(r.rcode() == 0 && a_ip(r) == "192.0.2.1");
+    expect(r.answers().begin()->ttl == 60);
     r = ask("A.TEST");
-    EXPECT(a_ip(r) == "192.0.2.1");
-    EXPECT(ask("a.test", DNSType::AAAA).answers().begin()->rdata.size() == 16);
-    EXPECT(ask("a..test").err() == EINVAL);
-    EXPECT(ask("cname.test").answers().begin()->type == DNSType::CNAME);
-    EXPECT(timed(T("dns::query(127.0.0.1)")));
+    expect(a_ip(r) == "192.0.2.1");
+    expect(ask("a.test", DNSType::AAAA).answers().begin()->rdata.size() == 16);
+    expect(ask("a..test").err() == EINVAL);
+    expect(ask("cname.test").answers().begin()->type == DNSType::CNAME);
+    expect(timed(T("dns::query(127.0.0.1)")));
 }
 
 static void test_cache(FakeDNS &dns) {
@@ -606,8 +610,8 @@ static void test_cache(FakeDNS &dns) {
     vector<DispatchResolv *> drs;
     vector<ResolverResponse> resps(N);
 
-    EXPECT(dns.count("a.test", false, 1) == 1);
-    EXPECT(dns.count("a.test", false, 28) == 1);
+    expect(dns.count("a.test", false, 1) == 1);
+    expect(dns.count("a.test", false, 28) == 1);
     for (uint i = 0; i < N; ++i) {
 	ws.push_back(&keep<Waiter>(*dsp));
 	drs.push_back(&keep<DispatchResolv>(*res));
@@ -615,95 +619,95 @@ static void test_cache(FakeDNS &dns) {
 	    "slow.test");
     }
     for (const auto &w : ws)
-	EXPECT(w->wait());
-    EXPECT(dns.count("slow.test", false) == 1);
+	expect(w->wait());
+    expect(dns.count("slow.test", false) == 1);
     for (const auto &r : resps)
-	EXPECT(a_ip(r) == "192.0.2.1");
+	expect(a_ip(r) == "192.0.2.1");
 
-    EXPECT(ask("nx.test").rcode() == 3);
-    EXPECT(ask("nx.test").rcode() == 3);
-    EXPECT(dns.count("nx.test", false) == 1);
-    EXPECT(ask("nodata.test").rcode() == 0);
-    EXPECT(ask("nodata.test").rcode() == 0);
-    EXPECT(dns.count("nodata.test", false) == 1);
-    EXPECT(ask("fail.test").rcode() == 2);
-    EXPECT(ask("fail.test").rcode() == 2);
-    EXPECT(dns.count("fail.test", false) == 2);
-    EXPECT(ask("nxshort.test").rcode() == 3);
-    EXPECT(ask("nxshort.test").rcode() == 3);
-    EXPECT(dns.count("nxshort.test", false) == 1);
+    expect(ask("nx.test").rcode() == 3);
+    expect(ask("nx.test").rcode() == 3);
+    expect(dns.count("nx.test", false) == 1);
+    expect(ask("nodata.test").rcode() == 0);
+    expect(ask("nodata.test").rcode() == 0);
+    expect(dns.count("nodata.test", false) == 1);
+    expect(ask("fail.test").rcode() == 2);
+    expect(ask("fail.test").rcode() == 2);
+    expect(dns.count("fail.test", false) == 2);
+    expect(ask("nxshort.test").rcode() == 3);
+    expect(ask("nxshort.test").rcode() == 3);
+    expect(dns.count("nxshort.test", false) == 1);
     this_thread::sleep_for(chrono::milliseconds(1300));
-    EXPECT(ask("nxshort.test").rcode() == 3);
-    EXPECT(dns.count("nxshort.test", false) == 2);
+    expect(ask("nxshort.test").rcode() == 3);
+    expect(dns.count("nxshort.test", false) == 2);
 }
 
 // cache hits count against the server whose answer was stored
 static void test_stats(void) {
-    static constexpr string_view sample = "dns_forward_cache_hits_total{"
-	"resolver=\"test\",to=\"127.0.0.1:";
+    static constexpr string_view sample =
+	R"(dns_forward_cache_hits_total{resolver="test",to="127.0.0.1:)";
     PrometheusWriter w("text/plain");
     size_t at;
     string prom;
 
-    EXPECT(timed(T("dns::cache(127.0.0.1)")));
+    expect(timed(T("dns::cache(127.0.0.1)")));
     res->metrics(w);
     prom = w.finish();
-    EXPECT((at = prom.find(sample)) != string::npos &&
+    expect((at = prom.find(sample)) != string::npos &&
 	(at = prom.find("\"udp\"} ", at)) != string::npos &&
 	prom[at + 7] != '0');
 }
 
 static void test_ttl(FakeDNS &dns, Resolver &plain) {
     for (const char *nm : {"bigttl.test", "zerottl.test", "partial.test"}) {
-	EXPECT(a_ip(ask(nm)) == "192.0.2.1");
-	EXPECT(a_ip(ask(nm)) == "192.0.2.1");
-	EXPECT(dns.count(nm, false) == 2);
+	expect(a_ip(ask(nm)) == "192.0.2.1");
+	expect(a_ip(ask(nm)) == "192.0.2.1");
+	expect(dns.count(nm, false) == 2);
     }
     // cached over a second ago so hits count the TTLs down
     ResolverResponse r(ask("a.test"));
 
-    EXPECT(dns.count("a.test", false, 1) == 1);
-    EXPECT(r.answers().begin()->ttl < 60 && r.answers().begin()->ttl > 50);
+    expect(dns.count("a.test", false, 1) == 1);
+    expect(r.answers().begin()->ttl < 60 && r.answers().begin()->ttl > 50);
     r = ask("nx.test");
-    EXPECT(dns.count("nx.test", false) == 1);
-    EXPECT(r.authority().begin()->ttl < 30 && r.authority().begin()->ttl > 20);
+    expect(dns.count("nx.test", false) == 1);
+    expect(r.authority().begin()->ttl < 30 && r.authority().begin()->ttl > 20);
     for (uint i = 0; i < 2; ++i)
-	EXPECT(a_ip(ask("nocache.test", DNSType::A, DNSMode::UDP, false,
+	expect(a_ip(ask("nocache.test", DNSType::A, DNSMode::UDP, false,
 	    &plain)) == "192.0.2.1");
-    EXPECT(dns.count("nocache.test", false) == 2);
+    expect(dns.count("nocache.test", false) == 2);
 }
 
 static void test_network(FakeDNS &dns) {
-    EXPECT(a_ip(ask("drop.test")) == "192.0.2.1");
-    EXPECT(dns.count("drop.test", false) == 2);
-    EXPECT(a_ip(ask("bad.test")) == "192.0.2.1");
+    expect(a_ip(ask("drop.test")) == "192.0.2.1");
+    expect(dns.count("drop.test", false) == 2);
+    expect(a_ip(ask("bad.test")) == "192.0.2.1");
 
     ResolverResponse r(ask("tc.test"));
 
-    EXPECT(r.tc() && r.answers().empty());
-    EXPECT(dns.count("tc.test", true) == 0);
+    expect(r.tc() && r.answers().empty());
+    expect(dns.count("tc.test", true) == 0);
     r = ask("tc.test", DNSType::A, DNSMode::UDP, true);
-    EXPECT(!r.tc() && a_ip(r) == "192.0.2.7");
-    EXPECT(dns.count("tc.test", true) == 1);
+    expect(!r.tc() && a_ip(r) == "192.0.2.7");
+    expect(dns.count("tc.test", true) == 1);
     // the TCP answer is shared with later UDP queries
-    EXPECT(a_ip(ask("tc.test")) == "192.0.2.7");
-    EXPECT(dns.count("tc.test", false) == 2);
-    EXPECT(a_ip(ask("a2.test", DNSType::A, DNSMode::TCP)) == "192.0.2.1");
-    EXPECT(dns.count("a2.test", true) == 1);
+    expect(a_ip(ask("tc.test")) == "192.0.2.7");
+    expect(dns.count("tc.test", false) == 2);
+    expect(a_ip(ask("a2.test", DNSType::A, DNSMode::TCP)) == "192.0.2.1");
+    expect(dns.count("a2.test", true) == 1);
 }
 
 static void test_edns(FakeDNS &dns, Resolver &plain) {
-    EXPECT(a_ip(ask("formerr.test")) == "192.0.2.1");
-    EXPECT(dns.count("formerr.test", false) == 2);
-    EXPECT(a_ip(ask("formerr2.test")) == "192.0.2.1");
-    EXPECT(dns.count("formerr2.test", false) == 1);
-    EXPECT(a_ip(ask("noedns.test", DNSType::A, DNSMode::UDP, false, &plain)) ==
+    expect(a_ip(ask("formerr.test")) == "192.0.2.1");
+    expect(dns.count("formerr.test", false) == 2);
+    expect(a_ip(ask("formerr2.test")) == "192.0.2.1");
+    expect(dns.count("formerr2.test", false) == 1);
+    expect(a_ip(ask("noedns.test", DNSType::A, DNSMode::UDP, false, &plain)) ==
 	"192.0.2.1");
     for (const auto &s : dns.seen()) {
 	if (s.name == "a.test")
-	    EXPECT(s.opt && s.optsize == 1232);
+	    expect(s.opt && s.optsize == 1232);
 	else if (s.name == "noedns.test" || s.name == "formerr2.test")
-	    EXPECT(!s.opt);
+	    expect(!s.opt);
     }
 }
 
@@ -712,14 +716,15 @@ static void test_ids(FakeDNS &dns) {
     uint seq = 0;
 
     for (uint i = 0; i < 20; ++i)
-	(void)ask(("id" + to_string(i) + ".test").c_str());
+	(void)ask(format("id{}.test", i).c_str());
     for (const auto &s : dns.seen())
 	if (s.name.starts_with("id"))
 	    ids.push_back(s.id);
-    EXPECT(ids.size() == 20);
+    expect(ids.size() == 20);
     for (size_t i = 1; i < ids.size(); ++i)
-	seq += ids[i] == (ushort)(ids[i - 1] + 1);
-    EXPECT(seq < 10);
+	if (ids[i] == (ushort)(ids[i - 1] + 1))
+	    ++seq;
+    expect(seq < 10);
 }
 
 static void test_addr(void) {
@@ -728,59 +733,59 @@ static void test_addr(void) {
     DispatchResolvAddr &ra = keep<DispatchResolvAddr>(*res);
 
     ra.lookup(Waiter::done, w, list, "a.test", 25);
-    EXPECT(w.wait() && ra.err() == 0);
+    expect(w.wait() && ra.err() == 0);
 
     vector<tstring> ips;
 
     for (const auto &n : list) {
 	ips.push_back(n.val.ip());
-	EXPECT(n.val.port() == 25 && n.val.requestedhost() == T("a.test"));
+	expect(n.val.port() == 25 && n.val.requestedhost() == T("a.test"));
     }
-    EXPECT(ips.size() == 2 && ips[0] == T("192.0.2.1") &&
+    expect(ips.size() == 2 && ips[0] == T("192.0.2.1") &&
 	ips[1] == T("2001:db8::1"));
 
     Waiter &w2 = keep<Waiter>(*dsp);
 
     ra.lookup(Waiter::done, w2, list, "nx.test", 25);
-    EXPECT(w2.wait() && ra.err() == ENOENT && list.empty());
+    expect(w2.wait() && ra.err() == ENOENT && list.empty());
 
     Waiter &w3 = keep<Waiter>(*dsp);
 
     ra.lookup(Waiter::done, w3, list, "127.0.0.9", 80);
-    EXPECT(w3.wait() && ra.err() == 0 &&
+    expect(w3.wait() && ra.err() == 0 &&
 	list.peek()->val.ip() == T("127.0.0.9") &&
 	list.peek()->val.port() == 80);
 
     Waiter &w4 = keep<Waiter>(*dsp);
 
     ra.lookup(Waiter::done, w4, list, "MyHost.test", 80);
-    EXPECT(w4.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+    expect(w4.wait() && ra.err() == 0 && list.peek()->val.ip() ==
 	T("192.0.2.99"));
 
     // one dot meets ndots=1 so is tried first, then each search domain
     Waiter &w5 = keep<Waiter>(*dsp);
 
     ra.lookup(Waiter::done, w5, list, "x", 80);
-    EXPECT(w5.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+    expect(w5.wait() && ra.err() == 0 && list.peek()->val.ip() ==
 	T("192.0.2.5"));
 
     Waiter &w6 = keep<Waiter>(*dsp);
 
     ra.lookup(Waiter::done, w6, list, "2001:db8::7", 80);
-    EXPECT(w6.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+    expect(w6.wait() && ra.err() == 0 && list.peek()->val.ip() ==
 	T("2001:db8::7") && list.peek()->val.port() == 80);
 
     Waiter &w7 = keep<Waiter>(*dsp);
 
     ra.lookup(Waiter::done, w7, list, "myhost6.test", 80);
-    EXPECT(w7.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+    expect(w7.wait() && ra.err() == 0 && list.peek()->val.ip() ==
 	T("2001:db8::99") && list.peek()->val.port() == 80);
 
     // an invalid hosts address is skipped, so DNS answers
     Waiter &w8 = keep<Waiter>(*dsp);
 
     ra.lookup(Waiter::done, w8, list, "badip.test", 80);
-    EXPECT(w8.wait() && ra.err() == 0 && list.peek()->val.ip() ==
+    expect(w8.wait() && ra.err() == 0 && list.peek()->val.ip() ==
 	T("192.0.2.1"));
 }
 
@@ -872,8 +877,8 @@ private:
 void LoadClient::start(void) {
     if (loop_exit())
 	return;
-    const string name(string(idn ? "b\xc3\xbc" : "h") + to_string(
-	seqno.fetch_add(1, memory_order_relaxed)) + ".load.test");
+    const string name(format("{}{}.load.test", idn ? "b\xc3\xbc" : "h",
+	seqno.fetch_add(1, memory_order_relaxed)));
 
     begin = uticks();
     dr.query(done, *this, &resp, mode, name, qtype, DNSClass::INTERNET,
@@ -884,7 +889,8 @@ void LoadClient::done(void) {
     uint n = 0;
 
     for (const auto &rr : resp.answers())
-	n += rr.type == qtype;
+	if (rr.type == qtype)
+	    ++n;
     if (!resp.err() && !resp.rcode() && !resp.tc() && n == (qtype ==
 	DNSType::A || qtype == DNSType::AAAA ? naddrs : 0)) {
 	stats.success(uticks() - begin);
@@ -961,12 +967,13 @@ int tmain(int argc, const tchar * const argv[]) {
 	} else if (!tstricmp(argv[i], T("-p")) && i + 1 < argc) {
 	    threads = (uint)tstrtoul(argv[++i], nullptr, 10);
 	} else if (!tstricmp(argv[i], T("-r")) && i + 1 < argc) {
+	    using enum DNSType;
 	    static const pair<const tchar *, DNSType> types[] = {
-		{T("a"), DNSType::A}, {T("aaaa"), DNSType::AAAA},
-		{T("cname"), DNSType::CNAME}, {T("mx"), DNSType::MX},
-		{T("ns"), DNSType::NS}, {T("ptr"), DNSType::PTR},
-		{T("soa"), DNSType::SOA}, {T("txt"), DNSType::TXT}
+		{T("a"), A}, {T("aaaa"), AAAA}, {T("cname"), CNAME},
+		{T("mx"), MX}, {T("ns"), NS}, {T("ptr"), PTR}, {T("soa"), SOA},
+		{T("txt"), TXT}
 	    };
+
 	    const auto *it = ranges::find_if(types, [&](const auto &t) {
 		return !tstricmp(t.first, argv[i + 1]);
 	    });
@@ -1017,9 +1024,7 @@ int tmain(int argc, const tchar * const argv[]) {
 	return 1;
     }
     if (server) {
-	dns.naddrs = naddrs;
-	dns.udpsockets = min(threads, 4U);
-	dns.logging = false;
+	dns.configure(naddrs, min(threads, 4U), false);
 	if (!dns.start(sa.ip().c_str(), client && !host ? (ushort)0 :
 	    sa.port())) {
 	    tcerr << T("dnstest: unable to listen on ") << sa.str() << endl;
@@ -1031,7 +1036,7 @@ int tmain(int argc, const tchar * const argv[]) {
     if (!client) {
 	tcout << T("dnstest: listening on ") << sa.str() << endl;
 	while (!qflag)
-	    usleep(100 * 1000);
+	    msleep(100);
 	d.stop();
 	tcout << T("queries=") << dns.queries() << T(" truncated=") <<
 	    dns.truncs() << endl;

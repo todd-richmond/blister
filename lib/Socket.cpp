@@ -179,7 +179,7 @@ tstring Sockaddr::ip(void) const {
 
 bool Sockaddr::ip(const tchar *s) {
     uchar buf[sizeof (in6_addr)];
-    const bool v6 = tstrchr(s, ':') != nullptr;
+    const bool v6 = tstring_view(s).contains(T(':'));
 
     return inet_pton(v6 ? AF_INET6 : AF_INET, tchartoachar(s), buf) == 1 &&
 	ip(span(buf, v6 ? sizeof (in6_addr) : sizeof (in_addr)));

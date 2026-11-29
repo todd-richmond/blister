@@ -17,6 +17,7 @@
 
 #include "stdapi.h"
 #include <fstream>
+#include <source_location>
 #include <signal.h>
 #include "Config.h"
 #include "Dispatch.h"
@@ -210,13 +211,13 @@ static void signal_handler(int) { qflag = true; }
 
 static int fails;
 
-#define CHECK(c) \
-    do { \
-	if (!(c)) { \
-	    ++fails; \
-	    tcerr << T("httptest:") << __LINE__ << T(": ") << T(#c) << endl; \
-	} \
-    } while (false)
+static void check(bool ok,
+    source_location loc = source_location::current()) {
+    if (!ok) {
+	++fails;
+	tcerr << T("httptest:") << loc.line() << T(": check failed") << endl;
+    }
+}
 
 // one URL fetched through the Resolver; get() blocks the caller
 class Probe: public DispatchObj {
@@ -287,10 +288,10 @@ static int unit(HTTPTest &ht, Config &cfg) {
 	for (int i = 0; i < (e ? 1 : 2); ++i) {	// the second reuses the socket
 	    const auto &r = p.result();
 
-	    CHECK(p.get());
-	    CHECK(r.err() == e);
+	    check(p.get());
+	    check(r.err() == e);
 	    if (!e)
-		CHECK(r.status() == 200 &&
+		check(r.status() == 200 &&
 		    string_view(r.data(), r.size()) == host);
 	}
     };
