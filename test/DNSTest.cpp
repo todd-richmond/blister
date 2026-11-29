@@ -481,7 +481,7 @@ static ResolverResponse ask(const char *name, DNSType type = DNSType::A,
     DispatchResolv &dr = keep<DispatchResolv>(*r);
     ResolverResponse resp;
 
-    dr.query(Waiter::done, w, &resp, mode, name, type, DNSClass::IN,
+    dr.query(Waiter::done, w, &resp, mode, name, type, DNSClass::INTERNET,
 	fallback);
     EXPECT(w.wait());
     return resp;
@@ -876,7 +876,7 @@ void LoadClient::start(void) {
 	seqno.fetch_add(1, memory_order_relaxed)) + ".load.test");
 
     begin = uticks();
-    dr.query(done, *this, &resp, mode, name, qtype, DNSClass::IN,
+    dr.query(done, *this, &resp, mode, name, qtype, DNSClass::INTERNET,
 	true);
 }
 

@@ -1970,5 +1970,5 @@ void DispatchResolvAddr::send(void) {
     }
     for (Leg &leg : legs)
 	leg.dr.query(Leg::done, leg, &leg.resp, DNSMode::UDP, names[idx],
-	    leg.type, DNSClass::IN, true);
+	    leg.type, DNSClass::INTERNET, true);
 }
