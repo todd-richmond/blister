@@ -1484,7 +1484,7 @@ uint Resolver::Cache::lifetime(const ResolverResponse &resp) const {
     }
     for (const auto &rr : resp.authority())
 	if (rr.type == DNSType::SOA && rr.rdata.size() >= 22)
-	    t = min({ t, ttl(rr.ttl),
+	    t = (min)({ t, ttl(rr.ttl),
 		ttl(be32(rr.rdata.data() + rr.rdata.size() - 4)) });
     if (!t || t == UINT_MAX)
 	return 0;
