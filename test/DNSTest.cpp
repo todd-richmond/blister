@@ -586,7 +586,7 @@ static void test_packets(void) {
     expect(r1.answers().empty());
     expect(!r2.answers().empty());
     expect(r2.answers().begin()->ttl == 0xfffffffeU);
-    expect(a_ip(r2) == "1.2.3.4");
+    expect(a_ip(r2) == "1.2.3.4");	// NOSONAR
     expect(r3.answers().empty());
     for (uint n = 0; n <= sizeof (pkt); ++n) {	// every prefix and bad byte
 	const ResolverResponse rp(pkt, n);

@@ -75,8 +75,8 @@ ResolverResponse ResolverResponse::aged(uint secs) const {
     uint off = qend();
     Record rec;
 
-    memcpy(b, buf.get(), len);
-    for (uint n = off ? ancount() + nscount() + be16(b + 10) : 0; n &&
+    ranges::copy_n(buf.get(), len, b);
+    for (uint n = off ? ancount() + nscount() + be16(buf.get() + 10) : 0; n &&
 	(off = record(off, rec)); --n) {
 	if (rec.type != (DNSType)41) {		// OPT TTL holds flags
 	    uchar *t = b + (rec.rdata.data() - buf.get()) - 6;
@@ -701,19 +701,18 @@ public:
     Cache(Lock &lk, Dispatcher &d, const tstring &sect, bool tcp):
 	mux(d, *this, sect, tcp), lock(lk), section(sect) {}
 
+    Dispatcher &dispatcher(void) { return mux.dispatcher(); }
     ushort ednssize(void) const { return edns; }
     void onError(ushort id, int err) { onResponse(id, ResolverResponse(err)); }
     void onResponse(ushort id, const ResolverResponse &resp,
 	Mux::Server *server = nullptr) {
 	resolve(id, resp, nullptr, server);
     }
+    // checked for a complete answer before sending a query
+    void peer(Cache &c) { other = &c; }
     void query(DispatchResolv &dr, const Query &q);
     void refresh(const SysConfig &sys);
     Stats stats(void);
-
-    Mux mux;
-    // checked for a complete answer before sending a query
-    Cache *other = nullptr;
 
 private:
     using Entry = DispatchResolv::Entry;
@@ -751,6 +750,7 @@ private:
 	e.waiters = &dr;
     }
 
+    Mux mux;
     Map cache;
     // uncached lookups by id when caching is disabled
     unordered_map<ushort, Entry> direct;
@@ -761,7 +761,7 @@ private:
     Lock &lock;
     uint idleft = 0, maxentries = 10000, maxttl = 300, minttl = 0;
     uint negttl = 300;
-    random_device rd;
+    Cache *other = nullptr;
     const tstring &section;
 
     uint cached = 0, concurrent = 0, hits = 0, pending = 0, queries = 0;
@@ -775,7 +775,7 @@ public:
 
     Impl(Dispatcher &d, const tstring &n): name(n), section(T("dns.resolver.") +
 	n), tcp(lock, d, section, true), udp(lock, d, section, false) {
-	udp.other = &tcp;
+	udp.peer(tcp);
     }
 
     static HostMap load_hosts(const tstring &path);
@@ -1492,6 +1492,7 @@ uint Resolver::Cache::lifetime(const ResolverResponse &resp) const {
 }
 
 ushort Resolver::Cache::newid(void) {
+    random_device rd;
     ushort id;
 
     do {					// four IDs per random draw
@@ -1557,7 +1558,7 @@ Resolver::Resolver() = default;
 Resolver::~Resolver() = default;
 
 Dispatcher &Resolver::dispatcher(void) const {
-    return impl->udp.mux.dispatcher();
+    return impl->udp.dispatcher();
 }
 
 void Resolver::init(Dispatcher &d, const tstring &name) {
@@ -1595,7 +1596,7 @@ void Resolver::metrics(PrometheusWriter &w) {
 	}
     };
     const auto server = [&]<class V>(const PrometheusFamily &f, V SS::*m) {
-	servers([&](const SS &ss, const PrometheusLabel (&l)[3]) {
+	servers([&w, &f, m](const SS &ss, const PrometheusLabel (&l)[3]) {
 	    if constexpr (same_as<V, uint>)
 		w.counter(f, ss.*m, l);
 	    else
@@ -1631,13 +1632,13 @@ void Resolver::metrics(PrometheusWriter &w) {
     server({"dns_forward_cache_hits", "Cache hits on answers from the server"},
 	&SS::hits);
     server({"dns_forward_errors", "Server errors"}, &SS::errors);
-    servers([&](const SS &ss, const PrometheusLabel (&l)[3]) {
+    servers([&w](const SS &ss, const PrometheusLabel (&l)[3]) {
 	w.histogram({"dns_forward_request_duration", "Server response time",
 	    "seconds"}, RTT_BOUNDS, ss.durations, (double)ss.dursum / 1e6, l);
     });
     server({"dns_forward_requests", "Queries sent to the server"},
 	&SS::queries);
-    servers([&](const SS &ss, const PrometheusLabel (&l)[3]) {
+    servers([&w](const SS &ss, const PrometheusLabel (&l)[3]) {
 	for (uint r = 0; r < ss.rcodes.size(); ++r) {
 	    const PrometheusLabel rl[] = {l[0], l[1], l[2], {"rcode",
 		RCODES[r]}};
@@ -1654,7 +1655,7 @@ void Resolver::metrics(PrometheusWriter &w) {
 
 void Resolver::refresh(void) {
     Impl &im = *impl;
-    const Config &cfg = im.udp.mux.dispatcher().config();
+    const Config &cfg = im.udp.dispatcher().config();
     const tchar *sect = im.section.c_str();
     SysConfig sys(SysConfig::load());
     const tstring ns(cfg.get(T("nameservers"), nullptr, sect));
@@ -1668,7 +1669,7 @@ void Resolver::refresh(void) {
 
     if (!ns.empty()) {
 	sys.servers.clear();
-	Impl::split(ns, T(", \t"), [&](tstring_view tok) {
+	Impl::split(ns, T(", \t"), [&sys](tstring_view tok) {
 	    const tstring t(tok);
 	    Sockaddr sa;
 
@@ -1685,7 +1686,7 @@ void Resolver::refresh(void) {
     if (cfg.exists(T("search"), sect)) {
 	sys.search.clear();
 	Impl::split(cfg.get(T("search"), nullptr, sect), T(", \t"),
-	    [&](tstring_view tok) {
+	    [&sys](tstring_view tok) {
 	    string s(tstringtoastring(tok));
 
 	    ranges::transform(s, s.begin(), ascii_fold<char>);
@@ -1727,7 +1728,7 @@ string Resolver::domain_to_ace(string_view domain) {
 string Resolver::normalize_domain(string_view domain) {
     const string ace(domain_to_ace(domain));
 
-    return ace.find("xn--") == string::npos ? ace : idn(ace, false);
+    return ace.contains("xn--") ? idn(ace, false) : ace;
 }
 
 #ifdef HAVE_IDN2
