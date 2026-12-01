@@ -21,6 +21,7 @@
 #include <climits>
 #include <concepts>
 #include <memory>
+#include <variant>
 #include <vector>
 #include "Dispatch.h"
 
@@ -29,18 +30,11 @@
  * constructed outside the pool lock. lock() waits until all are idle and
  * blocks getters until unlock(); its holder may only release() or unlock()
  */
-template<default_initializable C>
-class BLISTER_TEMPLATE ResourcePool: nocopy {
+template<default_initializable C, class D, class CV>
+class BLISTER_TEMPLATE ResourcePoolBase: nocopy {
 public:
-    explicit ResourcePool(uint lim = 32, uint maxcount = 1): lmt(lim),
-	maxuse(maxcount) {
-	if (UNLIKELY(!maxcount))
-	    abort();
-    }
-    ~ResourcePool() { clear(); }
-
     [[nodiscard]] C *allocate(void) {
-	Locker lkr(lk);
+	FastLocker lkr(lk);
 
 	while (locked)
 	    change.wait();
@@ -48,7 +42,7 @@ public:
     }
     [[nodiscard]] vector<C *> all(bool lockit = true, bool hold = false) {
 	vector<C *> ret;
-	Locker lkr(lk);
+	FastLocker lkr(lk);
 
 	if (lockit)
 	    drain();
@@ -59,27 +53,9 @@ public:
     }
     void clear(uint cnt = UINT_MAX) {
 	vector<Entry> dead;
-	Locker lkr(lk);
+	FastLocker lkr(lk);
 
 	reap(cnt, 0, dead);
-    }
-    [[nodiscard]] C *get(void) { return getsticky(nullptr); }
-    // waits for prefer while it is still pooled, else gets any resource
-    [[nodiscard]] C *getsticky(const C *prefer) {
-	Locker lkr(lk);
-
-	for (;;) {
-	    iterator it = prefer ? find(prefer) : pool.end();
-
-	    if (it == pool.end()) {
-		prefer = nullptr;
-		if (C *p = grab())
-		    return p;
-	    } else if (!locked && it->inuse < maxuse) {
-		return take(*it);
-	    }
-	    (prefer ? change : avail).wait();
-	}
     }
     uint limit(void) const {
 	FastLocker lkr(lk);
@@ -88,27 +64,29 @@ public:
     }
     void limit(uint lim) {
 	vector<Entry> dead;		// cppcheck-suppress variableScope
-	Locker lkr(lk);
+	FastLocker lkr(lk);
 	const uint old = exchange(lmt, lim);
 
 	if (lim < old)
 	    reap(UINT_MAX, lim, dead);
-	else if (lim > old)
-	    avail.broadcast();
+	else if (lim > old && !locked)
+	    self().grown(lim - old);
     }
     void lock(void) {
-	Locker lkr(lk);
+	FastLocker lkr(lk);
 
 	drain();
     }
     void release(const C *p) {
 	FastLocker lkr(lk);
+	iterator it = find(p);
 
-	--find(p)->inuse;
+	--it->inuse;
 	--used;
-	if (!locked)
-	    avail.set();
-	change.broadcast();
+	if (locked)
+	    change.broadcast();
+	else
+	    self().wake(it);
     }
     uint size(void) const {
 	FastLocker lkr(lk);
@@ -121,42 +99,69 @@ public:
 	unblock();
     }
 
-private:
+protected:
     struct Entry {
+	[[no_unique_address]] CV cv;
 	uint inuse = 0;
 	unique_ptr<C> obj;
     };
     using iterator = vector<Entry>::iterator;
 
+    ResourcePoolBase(uint lim, uint maxcount): maxuse(maxcount), lmt(lim) {
+	if (UNLIKELY(!maxcount))
+	    abort();
+    }
+
+    // lk held: take prefer while pooled, else any. On failure, it is the
+    // entry to wait on if prefer is still set, else wait for any
+    C *acquire(const C *&prefer, iterator &it) {
+	if (prefer) {
+	    it = find(prefer);
+	    if (it != pool.end())
+		return !locked && it->inuse < maxuse ? take(*it) : nullptr;
+	    prefer = nullptr;
+	}
+	return grab();
+    }
+    iterator find(const C *p) {
+	return ranges::find(pool, p, [](const Entry &e) {
+	    return e.obj.get();
+	});
+    }
+
+    Condvar change { lk };
+    mutable Lock lk;
+    bool locked = false;
+    const uint maxuse;
+    vector<Entry> pool;
+
+private:
     // lk held but released while constructing: returns the new resource, taken
     C *create(void) {
 	++pending;
 	lk.unlock();
 
 	unique_ptr<C> obj = make_unique<C>();
+	CV cv = self().newcv();
 
 	lk.lock();
 	--pending;
-	C *p = take(pool.emplace_back(0U, std::move(obj)));
+
+	C *p = take(pool.emplace_back(std::move(cv), 0U, std::move(obj)));
 
 	if (locked)
 	    change.broadcast();
-	else if (maxuse > 1)
-	    avail.broadcast();
+	else
+	    self().created();
 	return p;
     }
-    // lk held: set locked once free, then wait for all users to release
-    void drain(void) {
+    // lk held: lock once free, then await creators and, if idle, users
+    void drain(bool idle = true) {
 	while (locked)
 	    change.wait();
 	locked = true;
-	while (used || pending)
+	while (pending || (idle && used))
 	    change.wait();
-    }
-    iterator find(const C *p) {
-	return ranges::find(pool, p, [](const Entry &e) {
-	    return e.obj.get();
-	});
     }
     // any resource with capacity, round-robin; null if locked or full
     C *grab(void) {
@@ -176,35 +181,28 @@ private:
 	}
 	return n + pending < lmt ? create() : nullptr;
     }
+    CV newcv(void) { return {}; }
     // remove up to cnt entries, waiting without allowing reacquisition
     void reap(uint cnt, size_t keep, vector<Entry> &dead) {
-	while (locked)
-	    change.wait();
-	locked = true;
-	while (pending)
-	    change.wait();
+	drain(false);
 	cnt = (uint)min<size_t>(cnt, pool.size() > keep ? pool.size() - keep :
 	    0);
 	while (cnt) {
-	    size_t dst = 0;
-
-	    for (size_t i = 0; i < pool.size(); ++i) {
-		Entry &e = pool[i];
-
+	    for (Entry &e : pool) {
 		if (cnt && !e.inuse) {
+		    self().reaping(e);
 		    dead.push_back(std::move(e));
 		    --cnt;
-		} else if (dst++ != i) {
-		    pool[dst - 1] = std::move(e);
 		}
 	    }
-	    if (dst != pool.size())
-		pool.resize(dst);
+	    erase_if(pool, [](const Entry &e) { return !e.obj; }); // moved
 	    if (cnt)
 		change.wait();
 	}
 	unblock();
     }
+    void reaping(Entry &) {}
+    D &self(void) { return static_cast<D &>(*this); }
     C *take(Entry &e) {
 	++e.inuse;
 	++used;
@@ -212,24 +210,67 @@ private:
     }
     void unblock(void) {
 	locked = false;
-	avail.broadcast();
 	change.broadcast();
+	self().unblocked();
     }
 
-    Condvar avail { lk };
-    Condvar change { lk };
     size_t cursor = 0;
-    mutable Lock lk;
     uint lmt;
-    bool locked = false;
-    const uint maxuse;
     uint pending = 0;
-    vector<Entry> pool;
     uint used = 0;
 };
 
 template<default_initializable C>
-class BLISTER_TEMPLATE AsyncResourcePool: nocopy {
+class BLISTER_TEMPLATE ResourcePool: public ResourcePoolBase<C, ResourcePool<C>,
+    monostate> {
+public:
+    explicit ResourcePool(uint lim = 32, uint maxcount = 1): Base(lim,
+	maxcount) {}
+    ~ResourcePool() { this->clear(); }
+
+    [[nodiscard]] C *get(void) { return getsticky(nullptr); }
+    // waits for prefer while it is still pooled, else gets any resource
+    [[nodiscard]] C *getsticky(const C *prefer) {
+	FastLocker lkr(this->lk);
+	typename Base::iterator it;
+
+	for (;;) {
+	    if (C *p = this->acquire(prefer, it))
+		return p;
+	    if (prefer) {
+		++sticky;
+		this->change.wait();
+		--sticky;
+	    } else {
+		avail.wait();
+	    }
+	}
+    }
+
+private:
+    using Base = ResourcePoolBase<C, ResourcePool, monostate>;
+
+    void created(void) {
+	if (this->maxuse > 1)
+	    avail.broadcast();
+    }
+    void grown(uint) { avail.broadcast(); }
+    void unblocked(void) { avail.broadcast(); }
+    void wake(Base::iterator) {
+	if (sticky)
+	    this->change.broadcast();
+	avail.set();
+    }
+
+    Condvar avail { this->lk };
+    uint sticky = 0;
+
+    friend Base;
+};
+
+template<default_initializable C>
+class BLISTER_TEMPLATE AsyncResourcePool: public ResourcePoolBase<C,
+    AsyncResourcePool<C>, unique_ptr<AsyncCondvar>> {
 public:
     // Waiters must be destroyed before the pool
     class BLISTER_TEMPLATE Waiter: public AsyncCondvar::Waiter {
@@ -242,11 +283,13 @@ public:
 
 	// pass on a wakeup this waiter received but did not consume
 	void cancel(void) override {
-	    AsyncCondvar::Waiter::cancel();
+	    const bool linked = unwait();
+
+	    DispatchObj::cancel();
 
 	    FastLocker lkr(pool.lk);
 
-	    if (exchange(queued, false))
+	    if (exchange(queued, false) && !linked)
 		pool.wake(prefer ? pool.find(prefer) : pool.pool.end());
 	}
 
@@ -275,20 +318,11 @@ public:
 
 	// pool lock held on entry and always released
 	void tryget(void) {
-	    auto it = prefer ? pool.find(prefer) : pool.pool.end();
+	    typename Base::iterator it;
 
-	    if (it == pool.pool.end()) {
-		prefer = nullptr;
-		if (!(*ret = pool.grab())) {
-		    queued = true;
-		    wait(retry, pool.acv);
-		    return;
-		}
-	    } else if (!pool.locked && it->inuse < pool.maxuse) {
-		*ret = pool.take(*it);
-	    } else {
+	    if (!(*ret = pool.acquire(prefer, it))) {
 		queued = true;
-		wait(retry, *it->cv);
+		wait(retry, prefer ? *it->cv : pool.acv);
 		return;
 	    }
 	    pool.lk.unlock();
@@ -301,205 +335,46 @@ public:
 	const C *prefer = nullptr;
 	bool queued = false;
 	C **ret = nullptr;
-
-	friend class AsyncResourcePool;
     };
 
     explicit AsyncResourcePool(Dispatcher &d, uint lim = 32, uint maxcount = 1):
-	acv(d, lk), lmt(lim), maxuse(maxcount) {
-	if (UNLIKELY(!maxcount))
-	    abort();
-    }
-    ~AsyncResourcePool() { clear(); }
-
-    [[nodiscard]] C *allocate(void) {
-	Locker lkr(lk);
-
-	while (locked)
-	    change.wait();
-	return pool.size() + pending < lmt ? create() : nullptr;
-    }
-    [[nodiscard]] vector<C *> all(bool lockit = true, bool hold = false) {
-	vector<C *> ret;
-	Locker lkr(lk);
-
-	if (lockit)
-	    drain();
-	ret.reserve(pool.size());
-	for (Entry &e : pool)
-	    ret.push_back(hold ? take(e) : e.obj.get());
-	return ret;
-    }
-    void clear(uint cnt = UINT_MAX) {
-	vector<Entry> dead;
-	Locker lkr(lk);
-
-	reap(cnt, 0, dead);
-    }
-    uint limit(void) const {
-	FastLocker lkr(lk);
-
-	return lmt;
-    }
-    void limit(uint lim) {
-	vector<Entry> dead;		// cppcheck-suppress variableScope
-	Locker lkr(lk);
-	const uint old = exchange(lmt, lim);
-
-	if (lim < old) {
-	    reap(UINT_MAX, lim, dead);
-	} else if (lim > old && acv) {
-	    acv.set(lim - old);
-	}
-    }
-    void lock(void) {
-	Locker lkr(lk);
-
-	drain();
-    }
-    void release(const C *p) {
-	FastLocker lkr(lk);
-	auto it = find(p);
-
-	--it->inuse;
-	--used;
-	if (locked)
-	    change.broadcast();
-	else
-	    wake(it);
-    }
-    uint size(void) const {
-	FastLocker lkr(lk);
-
-	return (uint)pool.size();
-    }
-    void unlock(void) {
-	FastLocker lkr(lk);
-
-	unblock();
-    }
+	Base(lim, maxcount), acv(d, this->lk) {}
+    ~AsyncResourcePool() { this->clear(); }
 
 private:
-    struct Entry {
-	unique_ptr<AsyncCondvar> cv;
-	uint inuse = 0;
-	unique_ptr<C> obj;
-    };
-    using iterator = vector<Entry>::iterator;
+    using Base = ResourcePoolBase<C, AsyncResourcePool,
+	unique_ptr<AsyncCondvar>>;
 
-    // lk held but released while constructing: returns the new resource, taken
-    C *create(void) {
-	++pending;
-	lk.unlock();
-
-	unique_ptr<C> obj = make_unique<C>();
-	unique_ptr<AsyncCondvar> rcv = make_unique<AsyncCondvar>(
-	    acv.dispatcher(), lk);
-
-	lk.lock();
-	--pending;
-
-	C *p = take(pool.emplace_back(std::move(rcv), 0U, std::move(obj)));
-
-	if (locked)
-	    change.broadcast();
-	else if (acv)
-	    acv.set(maxuse - 1);
-	return p;
+    void created(void) {
+	if (acv)
+	    acv.set(this->maxuse - 1);
     }
-    // lk held: set locked once free, then wait for all users to release
-    void drain(void) {
-	while (locked)
-	    change.wait();
-	locked = true;
-	while (used || pending)
-	    change.wait();
+    void grown(uint n) {
+	if (acv)
+	    acv.set(n);
     }
-    iterator find(const C *p) {
-	return ranges::find(pool, p, [](const Entry &e) {
-	    return e.obj.get();
-	});
+    unique_ptr<AsyncCondvar> newcv(void) {
+	return make_unique<AsyncCondvar>(acv.dispatcher(), this->lk);
     }
-    // any resource with capacity, round-robin; null if locked or full
-    C *grab(void) {
-	if (locked)
-	    return nullptr;
-
-	const size_t n = pool.size();
-	size_t i = cursor < n ? cursor : 0;
-
-	for (size_t k = 0; k < n; ++k) {
-	    if (pool[i].inuse < maxuse) {
-		cursor = i + 1;
-		return take(pool[i]);
-	    }
-	    if (++i == n)
-		i = 0;
-	}
-	return n + pending < lmt ? create() : nullptr;
-    }
-    // remove up to cnt entries, waiting without allowing reacquisition
-    void reap(uint cnt, size_t keep, vector<Entry> &dead) {
-	while (locked)
-	    change.wait();
-	locked = true;
-	while (pending)
-	    change.wait();
-	cnt = (uint)min<size_t>(cnt, pool.size() > keep ? pool.size() - keep :
-	    0);
-	while (cnt) {
-	    size_t dst = 0;
-
-	    for (size_t i = 0; i < pool.size(); ++i) {
-		Entry &e = pool[i];
-
-		if (cnt && !e.inuse) {
-		    e.cv->requeue(acv);
-		    dead.push_back(std::move(e));
-		    --cnt;
-		} else if (dst++ != i) {
-		    pool[dst - 1] = std::move(e);
-		}
-	    }
-	    if (dst != pool.size())
-		pool.resize(dst);
-	    if (cnt)
-		change.wait();
-	}
-	unblock();
-    }
-    C *take(Entry &e) {
-	++e.inuse;
-	++used;
-	return e.obj.get();
-    }
-    void unblock(void) {
-	locked = false;
-	change.broadcast();
+    void reaping(Base::Entry &e) { e.cv->requeue(acv); }
+    void unblocked(void) {
 	acv.broadcast();
-	for (Entry &e : pool)
+	for (auto &e : this->pool)
 	    e.cv->broadcast();
     }
     // pass one wakeup to a sticky waiter on it, else to any waiter
-    void wake(iterator it) {
-	if (locked)
+    void wake(Base::iterator it) {
+	if (this->locked)
 	    return;
-	if (it != pool.end() && *it->cv)
+	if (it != this->pool.end() && *it->cv)
 	    it->cv->set();
 	else if (acv)
 	    acv.set();
     }
 
     AsyncCondvar acv;
-    Condvar change { lk };
-    size_t cursor = 0;
-    mutable Lock lk;
-    uint lmt;
-    bool locked = false;
-    const uint maxuse;
-    uint pending = 0;
-    vector<Entry> pool;
-    uint used = 0;
+
+    friend Base;
 };
 
 #endif // ResourcePool_h

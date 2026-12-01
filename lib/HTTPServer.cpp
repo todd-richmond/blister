@@ -30,6 +30,7 @@
 #include "Log.h"
 #include "Timing.h"
 
+static constexpr size_t MaxArgs = 1000;		// query or form fields
 static constexpr ulong MaxHdrs = 64UL * 1024;	// request + header bytes
 static constexpr size_t MaxHdrCount = 100;
 static constexpr ulong MaxBody = 256UL * 1024 * 1024;
@@ -193,9 +194,13 @@ void HTTPServerSocket::readhdrs() {
 	char *p;
 
 	if (sz > MaxHdrs) {
+	    // parse() never ran: reset what reply() reads
+	    begin = uticks();
 	    cmd = "BADCMD";
 	    path = "/";
 	    prot = "HTTP/1.0";
+	    method = Method::Other;
+	    postin = postsz = 0;
 	    error(431, true);
 	    return;
 	}
@@ -230,7 +235,7 @@ void HTTPServerSocket::readhdrs() {
 void HTTPServerSocket::readpost() {
     ulong in = 0;
     // chunked: size unknown so always use own buffer
-    bool chunky = postsz == (ulong)-1;
+    const bool chunky = postsz == (ulong)-1;
     bool eof = false;
     ulong room = postdatasz ? postdatasz - postin : chunky ? 0 : sz - datasz;
     ulong left = chunky ? room : postsz - postin;
@@ -239,25 +244,21 @@ void HTTPServerSocket::readpost() {
 	disconnect();
 	return;
     }
-    if (msg != DispatchClose && (chunky ? room <= 100 : !postdatasz && room <
-	left + 1)) {
-	if (chunky) {
-	    in = postin < 8UL * 1024 ? 16UL * 1024 : postin * 2;
-	    if (in > MaxBody)
-		in = MaxBody;
-	    if (in <= postin + 100) {
-		error(413, true);
-		return;
-	    }
-	} else {
-	    in = postsz;
+    // grow as data arrives so a declared length alone reserves nothing
+    if (msg != DispatchClose && (chunky ? room <= 100 : postdatasz ? !room :
+	room < left + 1)) {
+	in = min(postin < 8UL * 1024 ? 16UL * 1024 : postin * 2, chunky ?
+	    MaxBody : postsz);
+	if (chunky && in <= postin + 100) {
+	    error(413, true);
+	    return;
 	}
 	postdata_grow(readpost, postin, in + 1);
 	postdatasz = in;
 	return;
     }
     if (msg == DispatchClose || (in = (ulong)read(postdata + postin,
-	(uint)left)) == (ulong)-1) {
+	(uint)min(left, room))) == (ulong)-1) {
 	// a half closed client may have already sent the whole chunked body
 	if (!chunky || !postdatasz) {
 	    disconnect();
@@ -278,7 +279,7 @@ void HTTPServerSocket::readpost() {
 	ulong pos = chunkin + gap;
 
 	// skip over terminating CRLF of previous chunk
-	if (chunkin && !chunktrailer) {
+	if (chunkin && !chunktrailers) {
 	    if (postin < pos + 2)
 		break;
 	    if (postdata[pos] != '\r' || postdata[pos + 1] != '\n') {
@@ -301,11 +302,19 @@ void HTTPServerSocket::readpost() {
 	    }
 	    break;
 	}
-	if (chunktrailer) {
-	    if (postdata[pos] == '\r' || postdata[pos] == '\n') {
+	// a bare LF would be a line end to a lenient peer
+	if (lf == postdata + pos || lf[-1] != '\r') {
+	    error(400, true);
+	    return;
+	}
+	if (chunktrailers) {
+	    if (lf == postdata + pos + 1) {
 		// final CRLF
 		postsz = chunkin;
 		left = 0;
+	    } else if (++chunktrailers > MaxHdrCount) {
+		error(431, true);
+		return;
 	    }
 	} else {
 	    const char *b = postdata + pos;
@@ -315,8 +324,8 @@ void HTTPServerSocket::readpost() {
 		error(413, true);
 		return;
 	    }
-	    if (ec != errc() ||
-		(e < lf && !string_view("\r; \t").contains(*e))) {
+	    if (ec != errc() || (e < lf - 1 && (!string_view("; \t").contains(
+		*e) || memchr(e, '\r', (size_t)(lf - 1 - e))))) {
 		error(400, true);
 		return;
 	    }
@@ -330,7 +339,8 @@ void HTTPServerSocket::readpost() {
 	if (postsz != (ulong)-1)
 	    break;
 	if (!chunksize) {
-	    chunktrailer = true;
+	    if (!chunktrailers)
+		chunktrailers = 1;
 	    continue;
 	}
 	memmove(postdata + chunkin, lf, min((size_t)(postdata + postin - lf),
@@ -436,7 +446,10 @@ void HTTPServerSocket::parse(void) {
     } else {
 	*pp++ = '\0';
 	argdata = pp;
-	urldecode(pp, args);
+	if (!urldecode(pp, args)) {
+	    error(414, true);
+	    return;
+	}
     }
     if (!noprot) {
 	p += strspn(p, " \t");
@@ -452,6 +465,13 @@ void HTTPServerSocket::parse(void) {
 	}
 	*p++ = '\0';
     }
+    // scan() turned only the last header LF into NUL: CR is otherwise bare
+    if (*p == '\n') {
+	p++;
+    } else if (*p) {
+	error(400, true);
+	return;
+    }
     if (strnicmp(prot, "HTTP/", 5) != 0 || (uchar)(prot[5] - '0') > 9 ||
 	prot[6] != '.' || (uchar)(prot[7] - '0') > 9 || prot[8]) {
 	prot = "HTTP/1.0";
@@ -464,8 +484,6 @@ void HTTPServerSocket::parse(void) {
     } else if (prot[7] > '1') {
 	prot = "HTTP/1.1";
     }
-    if (*p == '\n')
-	p++;
     buf = p;
     attrs.clear();
     while (*buf) {
@@ -506,6 +524,10 @@ void HTTPServerSocket::parse(void) {
 	    error(431, true);
 	    return;
 	}
+	if (stringieq(buf, "connection")) {
+	    connclose |= hastoken(p, "close");
+	    connkeepalive |= hastoken(p, "keep-alive");
+	}
 
 	auto [it, added] = attrs.try_emplace(buf, p);
 
@@ -515,10 +537,6 @@ void HTTPServerSocket::parse(void) {
 		stringieq(buf, "transfer-encoding")) {
 		error(400, true);
 		return;
-	    }
-	    if (stringieq(buf, "connection")) {
-		connclose |= hastoken(it->second, "close");
-		connkeepalive |= hastoken(it->second, "keep-alive");
 	    }
 	    it->second = p;
 	}
@@ -544,7 +562,7 @@ void HTTPServerSocket::parse(void) {
 	    return;
 	}
 	postchunking = true;
-	chunktrailer = false;
+	chunktrailers = 0;
 	chunkin = 0;
 	postsz = (ulong)-1;
     } else if ((val = attr("content-length")) != nullptr) {
@@ -596,8 +614,11 @@ void HTTPServerSocket::exec(void) {
     case Post:
 	// ignore parameters such as "; charset=..."
 	if ((val = attr("content-type")) != nullptr && stringieq(string_view(
-	    val, strcspn(val, " \t;")), "application/x-www-form-urlencoded"))
-	    urldecode(postdata, postargs);
+	    val, strcspn(val, " \t;")), "application/x-www-form-urlencoded") &&
+	    !urldecode(postdata, postargs)) {
+	    error(413, true);
+	    break;
+	}
 	post();
 	break;
     case Put:
@@ -612,18 +633,10 @@ void HTTPServerSocket::exec(void) {
 }
 
 size_t HTTPServerSocket::unescape(char *s, bool plus) {
-#ifdef UNICODE
-    tstring t(achartotchar(s));
-
-    URL::unescape(t, plus);
-    strcpy(s, tstringtoachar(t));
-    return strlen(s);
-#else
     return URL::unescape(s, plus);
-#endif
 }
 
-void HTTPServerSocket::urldecode(char *buf, attrmap &amap) const {
+bool HTTPServerSocket::urldecode(char *buf, attrmap &amap) {
     amap.clear();
     while (buf) {
 	char *rest = strchr(buf, '&');
@@ -640,23 +653,23 @@ void HTTPServerSocket::urldecode(char *buf, attrmap &amap) const {
 	    if (eq)
 		unescape(eq);
 	    amap[buf] = eq ? eq : "";
+	    if (amap.size() > MaxArgs)
+		return false;
 	}
 	buf = rest;
     }
+    return true;
 }
 
 void HTTPServerSocket::keepalive(void) {
-    const char *conn = attr("Connection");
+    const bool http11 = prot[7] == '1';
     const char *pragma;
 
-    ka = !connclose && !(conn && hastoken(conn, "close")) &&
-	(prot[7] == '1' || connkeepalive ||
-	(conn && hastoken(conn, "keep-alive")) ||
-	((pragma = attr("Pragma")) && stringieq(pragma, "keep-alive")));
-    if (ka)
-	hdrs.write("Connection: keep-alive\r\n");
-    else if (prot[7] == '1')
-	hdrs.write("Connection: close\r\n");
+    ka = !connclose && (http11 || connkeepalive || ((pragma = attr("Pragma")) &&
+	stringieq(pragma, "keep-alive")));
+    // only a change from the protocol default needs a header
+    if (ka != http11)
+	hdrs.write(ka ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
 }
 
 void HTTPServerSocket::send(void) {
@@ -754,9 +767,8 @@ void HTTPServerSocket::reply(const char *p, ulong len) {
 
     if (len == (ulong)-1)
 	len = p ? (ulong)strlen(p) : 0;
-    if (!nolen) {
+    if (!nolen)
 	hdrs.writev("Content-Length: ", (ullong)body.size() + len, CRLF);
-    }
     hdrs.write(CRLF);
     const string_view headers(hdrs.view());
 
@@ -779,13 +791,17 @@ void HTTPServerSocket::reply(const char *p, ulong len) {
     // Timing keeps every key forever: only 2xx API replies use a path prefix
     if (_status >= 200 && _status < 300) {
 	const string_view res(staticfile ? "file" : resource(path));
+	auto put = [&k, last](char c) {
+	    if (k < last)
+		*k++ = c;
+	};
 
-	for (const char *s = cmd; *s && k < last; s++)
-	    *k++ = (char)tolower((uchar)*s);
-	for (const char *s = "::"; *s && k < last; s++)
-	    *k++ = *s;
-	for (size_t u = 0; u < res.size() && k < last; ++u)
-	    *k++ = res[u];
+	for (const char *s = cmd; *s; s++)
+	    put((char)tolower((uchar)*s));
+	put(':');
+	put(':');
+	for (char c : res)
+	    put(c);
     } else {
 	memcpy(key, "http::", 6);
 	k = to_chars(key + 6, last, _status).ptr;
@@ -815,33 +831,32 @@ void HTTPServerSocket::reply(int fd, ulong len) {
 	else
 	    reply(fbuf.get(), len);
 	return;
-    } else {
-#ifdef _WIN32
-	HANDLE hdl;
-
-	if ((hdl = CreateFileMapping((HANDLE)(ullong)fd, NULL, PAGE_READONLY,
-	    0, (DWORD)len, NULL)) == nullptr) {
-	    error(404);
-	    return;
-	}
-	if ((fmap = (char *)MapViewOfFile(hdl, FILE_MAP_READ,
-	    0, 0, len)) == nullptr) {
-	    CloseHandle(hdl);
-	    error(404);
-	    return;
-	}
-	CloseHandle(hdl);
-#else
-	void *p = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-
-	if (p == MAP_FAILED) {
-	    error(500);
-	    return;
-	}
-	fmap = (char *)p;
-#endif
-	fmapsz = len;
     }
+#ifdef _WIN32
+    HANDLE hdl;
+
+    if ((hdl = CreateFileMapping((HANDLE)(ullong)fd, NULL, PAGE_READONLY, 0,
+	(DWORD)len, NULL)) == nullptr) {
+	error(404);
+	return;
+    }
+    if ((fmap = (char *)MapViewOfFile(hdl, FILE_MAP_READ, 0, 0, len)) ==
+	nullptr) {
+	CloseHandle(hdl);
+	error(404);
+	return;
+    }
+    CloseHandle(hdl);
+#else
+    void *p = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+
+    if (p == MAP_FAILED) {
+	error(500);
+	return;
+    }
+    fmap = (char *)p;
+#endif
+    fmapsz = len;
     // coverity[string_null : FALSE ]
     reply(fmap, len);
 }

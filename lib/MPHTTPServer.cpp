@@ -40,31 +40,38 @@ static constexpr ulong ShmKeep = 128UL * 1024;	// larger segments detach
 static tchar pidprefix[32];
 
 void MPHTTPSocket::exec(void) {
-    mpdspr().request();
+    if (mpdspr().request())
+	connclose = true;		// keep-alive would delay the exit
     MPHTTPDispatcher::logprefix();
     HTTPTLSServer::exec();
 }
 
 void MPHTTPSocket::get(bool) {
-    bool close = mpdspr().complete();
-
     if (!strcmp(path, "/check")) {
-	status(200, "text/plain", 0, nullptr, close);
+	status(200);
 	*this << "OK";
     } else if (!strcmp(path, "/metrics")) {
-	sendmetrics(close);
+	sendmetrics();
 	return;
     } else if (!strcmp(path, "/timing")) {
-	status(200, "text/plain", 0, nullptr, close);
+	status(200);
 	*this << tstringtoastring(dtiming.data());
     } else if (!strcmp(path, "/version")) {
-	status(200, "text/plain", 0, nullptr, close);
+	status(200);
 	*this << tstringtoastring(dspr.config().get(T("version")));
     } else {
-	error(404, close);
+	error(404);
 	return;
     }
     reply();
+}
+
+// the whole value or fail: from_chars stops at trailing junk
+template<class T> bool ShMemHTTPSocket::number(const char *s, T &val) {
+    const char *end = s + strlen(s);
+    const auto [p, ec] = from_chars(s, end, val);
+
+    return ec == errc() && p == end;
 }
 
 void ShMemHTTPSocket::cleanup(bool force) {
@@ -144,7 +151,7 @@ void ShMemHTTPSocket::post(void) {
 	struct shmid_ds ds;
 	int id;
 
-	if (from_chars(val, val + strlen(val), id).ec != errc()) {
+	if (!number(val, id)) {
 	    error(400);
 	    return;
 	} else if (id != shmid) {
@@ -167,8 +174,8 @@ void ShMemHTTPSocket::post(void) {
 	}
 #endif
 	// client sizes must stay inside the segment
-	if ((val = attr("X-Shm-Size")) == nullptr || from_chars(val, val +
-	    strlen(val), len).ec != errc() || len > shmsz) {
+	if ((val = attr("X-Shm-Size")) == nullptr || !number(val, len) ||
+	    len > shmsz) {
 	    error(400);
 	    return;
 	}
@@ -230,10 +237,12 @@ void ShMemHTTPSocket::post(void) {
 	filemem = mem;
 	filesz = (ulong)st.st_size;
 	len = filesz;
+#if !MAP_POPULATE			// else already faulted in
 	if (len > ShmKeep) {
 	    (void)posix_madvise(mem, len, POSIX_MADV_SEQUENTIAL);
 	    (void)posix_madvise(mem, len, POSIX_MADV_WILLNEED);
 	}
+#endif
 #endif
     } else {
 	mem = postdata;
@@ -253,7 +262,6 @@ void ShMemHTTPSocket::replydone(DispatchObjCB cb) {
 
 void MPHTTPListenSocket::accepted(void) {
     auto &d = (MPHTTPDispatcher &)dspr;
-    Socket s;
 
     if (UNLIKELY(reason() == DispatchClose)) {
 	dloge(Log::mod(HTTPServerSocket::section()), Log::cmd(T("accept")),
@@ -263,6 +271,8 @@ void MPHTTPListenSocket::accepted(void) {
 	return;
     }
     while (!d.complete()) {
+	Socket s;
+
 	if (UNLIKELY(!accept(s, true, true))) {
 	    if (err() == WSAEWOULDBLOCK)
 		break;
@@ -283,12 +293,12 @@ void MPHTTPListenSocket::accepted(void) {
 	    cancel();
 	    return;
 	}
-	s = Socket();
     }
+    // recheck: drain() may cancel before relisten() rearms
+    if (!d.complete())
+	relisten();
     if (d.complete())
 	cancel();
-    else
-	relisten();
 }
 
 const Sockaddr *MPHTTPDispatcher::address(void) const {
@@ -304,12 +314,16 @@ void MPHTTPDispatcher::closed(void) {
 
 // bound how long open connections may delay the exit
 void MPHTTPDispatcher::drain(void) {
-    if (!draining.exchange(true))
+    if (draining.exchange(true))
+	return;
+    // an EPOLLEXCLUSIVE wakeup left unaccepted strands the connection
+    if (lsock)
+	lsock->cancel();
 #ifdef _WIN32
-	(void)CreateTimerQueueTimer(&timer, nullptr, drained, this,
-	    cfg.get(T("watch.stop"), 60U) * 1000, 0, WT_EXECUTEONLYONCE);
+    (void)CreateTimerQueueTimer(&timer, nullptr, drained, this,
+	cfg.get(T("watch.stop"), 60U) * 1000, 0, WT_EXECUTEONLYONCE);
 #else
-	alarm(cfg.get(T("watch.stop"), 60U));
+    alarm(cfg.get(T("watch.stop"), 60U));
 #endif
 }
 
@@ -382,9 +396,13 @@ void MPHTTPDispatcher::refresh(bool recycle) {
 }
 
 uint MPHTTPDispatcher::remaining(void) const {
-    uint m = maxreq, t = totreq;
+    const uint m = maxreq, t = totreq;
 
-    return retired ? 0 : !m ? (uint)-1 : m > t ? m - t : 0;
+    if (retired)
+	return 0;
+    if (!m)
+	return UINT_MAX;
+    return m > t ? m - t : 0;
 }
 
 void MPHTTPDispatcher::retire(void) {
@@ -444,12 +462,10 @@ void MPHTTPDaemon::onResume(void) {
 }
 
 int MPHTTPDaemon::onStart(int argc, const tchar * const *argv) {
-    int ret;
-
 #ifdef _WIN32
     dspr.daemon = this;		// not in ctor: dspr may be an unbuilt member
 #endif
-    if ((ret = Daemon::onStart(argc, argv)) != 0)
+    if (const int ret = Daemon::onStart(argc, argv))
 	return ret;
     if (worker()) {
 	*format_to_n(pidprefix, std::size(pidprefix) - 1, T("pid={}"),

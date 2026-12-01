@@ -589,6 +589,17 @@ public:
 	    DispatchObj::cancel();
 	}
 
+    protected:
+	// true if still queued, so no wakeup was received
+	bool unwait(void) {
+	    FastLocker lkr(lck);
+	    const bool queued = exchange(waiting, false);
+
+	    if (queued)
+		ac->waiters.pop(link);
+	    return queued;
+	}
+
     private:
 	// own node so a queued ready() cannot corrupt the waiter list
 	struct Link: ObjectList<Link>::Node {
@@ -596,15 +607,6 @@ public:
 
 	    Waiter &waiter;
 	};
-
-	void unwait(void) {
-	    lck.lock();
-	    if (waiting) {
-		waiting = false;
-		ac->waiters.pop(link);
-	    }
-	    lck.unlock();
-	}
 
 	Lock &lck;
 	AsyncCondvar &home;

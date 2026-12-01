@@ -970,13 +970,13 @@ void Resolver::Mux::TCPConn::Sock::query(const Query &q) {
     uchar f[2 + Query::MAXSIZE];
     DispatchObjCB kick = nullptr;
     const uint n = q.size() + 2;
-    int sent = 0;
 
     f[0] = (uchar)(q.size() >> 8);
     f[1] = (uchar)q.size();
     memcpy(f + 2, q.data(), q.size());
     {
 	const FastLocker lkr(lock);
+	int sent = 0;
 
 	// inline writes stay locked to fence other writers and reset()'s close
 	if (state == Open && !busy) {
@@ -1484,8 +1484,8 @@ uint Resolver::Cache::lifetime(const ResolverResponse &resp) const {
     }
     for (const auto &rr : resp.authority())
 	if (rr.type == DNSType::SOA && rr.rdata.size() >= 22)
-	    t = min(min(t, ttl(rr.ttl)),
-		ttl(be32(rr.rdata.data() + rr.rdata.size() - 4)));
+	    t = min({ t, ttl(rr.ttl),
+		ttl(be32(rr.rdata.data() + rr.rdata.size() - 4)) });
     if (!t || t == UINT_MAX)
 	return 0;
     return max(min(t, n ? maxttl : negttl), minttl);
@@ -1853,7 +1853,6 @@ void DispatchResolvAddr::cancel(void) {
 
 void DispatchResolvAddr::lookup(DispatchObjCB cb, DispatchObj &co,
     SockaddrList &out, string_view name, ushort p) {
-    Resolver::Impl &impl = *resolver.impl;
     bool found = false;
     Sockaddr sa;
 
@@ -1875,6 +1874,7 @@ void DispatchResolvAddr::lookup(DispatchObjCB cb, DispatchObj &co,
 	return;
     }
     {
+	Resolver::Impl &impl = *resolver.impl;
 	const FastLocker lkr(impl.lock);
 	string key(host);
 

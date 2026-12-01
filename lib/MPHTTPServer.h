@@ -73,10 +73,12 @@ private:
     void opened(void) { ++curcon; }
     void quit(void);
     // complete() not == so a lowered maxrequests still drains
-    void request(void) {
+    bool request(void) {
 	++totreq;
-	if (complete())
-	    drain();
+	if (!complete())
+	    return false;
+	drain();
+	return true;
     }
 #ifdef _WIN32
     static void __stdcall drained(void *d, BOOLEAN);
@@ -133,6 +135,9 @@ protected:
     virtual bool onPost(const char *name, void *mem, ulong len) = 0;
     void post(void) override;
     void replydone(DispatchObjCB cb) override;
+
+private:
+    template<class T> static bool number(const char *s, T &val);
 };
 
 class BLISTERTLS MPHTTPListenSocket: public DispatchListenSocket {

@@ -35,6 +35,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define __builtin_prefetch(p, i, j)
 #define __no_sanitize(check)
+#define __noinline		__declspec(noinline)
 #define __no_sanitize_address
 #define __no_sanitize_memory
 #define __no_sanitize_thread
@@ -53,6 +54,7 @@
 #define __forceinline		inline
 #endif
 #define __no_sanitize(check)	__attribute__((no_sanitize(check)))
+#define __noinline		__attribute__((noinline))
 #define __no_sanitize_address	__no_sanitize("address")
 #define __no_sanitize_memory	__no_sanitize("memory")
 #define __no_sanitize_thread	__no_sanitize("thread")
@@ -890,13 +892,8 @@ inline const ULONGLONG qpc_freq = [] {
     QueryPerformanceFrequency(&freq);
     return (ULONGLONG)freq.QuadPart;
 }();
-
-static __forceinline msec_t mticks(void) {
-    LARGE_INTEGER now;
-
-    QueryPerformanceCounter(&now);
-    return (ULONGLONG)now.QuadPart * 1000 / qpc_freq;
-}
+// 32.32 fixed point usec per tick avoids 2 divisions per call
+inline const ULONGLONG qpc_usec = (1000000ULL << 32) / qpc_freq;
 
 static __forceinline usec_t uticks(void) {
     LARGE_INTEGER now;
@@ -904,17 +901,31 @@ static __forceinline usec_t uticks(void) {
 
     QueryPerformanceCounter(&now);
     ticks = (ULONGLONG)now.QuadPart;
-    // split so ticks * 1000000 cannot overflow after ~21 days at 10MHz
-    return ticks / qpc_freq * 1000000 + ticks % qpc_freq * 1000000 / qpc_freq;
+    return __umulh(ticks, qpc_usec) << 32 | ticks * qpc_usec >> 32;
 }
+
+static __forceinline msec_t mticks(void) { return uticks() / 1000; }
 #elif defined(__APPLE__)
+#ifdef __cplusplus
+#include <mach/mach_time.h>
+
+// 0.64 fixed point usec per tick replaces per call timebase division
+inline const uint64_t mach_usec = [] {
+    mach_timebase_info_data_t tb;
+
+    mach_timebase_info(&tb);
+    return (uint64_t)(((__uint128_t)tb.numer << 64) / (tb.denom * 1000ULL));
+}();
+
 static __forceinline msec_t mticks(void) {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX) / 1000000;
+    return (msec_t)((__uint128_t)mach_approximate_time() * mach_usec >> 64) /
+	1000;
 }
 
 static __forceinline usec_t uticks(void) {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+    return (usec_t)((__uint128_t)mach_absolute_time() * mach_usec >> 64);
 }
+#endif
 #else
 static __forceinline msec_t mticks(void) {
     struct timespec ts;

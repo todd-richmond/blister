@@ -52,7 +52,7 @@ public:
     const attrmap &arguments(void) const { return args; }
     const hdrmap &attributes(void) const { return attrs; }
     const attrmap &postarguments(void) const { return postargs; }
-    void urldecode(char *buf, attrmap &amap) const;
+    static bool urldecode(char *buf, attrmap &amap);
     virtual const char *mimetype(const char *ext) const;
     void start(void) override { readable(readhdrs, rto); }
     static void pause(bool b) { paused = b; }
@@ -61,6 +61,7 @@ public:
 
 protected:
     string argdata;
+    bool connclose = false;
     iovec iov[3] = {};
     bufferstream<char> hdrs, ss;
     const char *path = nullptr, *prot = nullptr;
@@ -115,9 +116,10 @@ private:
     attrmap args, postargs;
     hdrmap attrs;
     ulong chunkin = 0;
-    bool chunktrailer = false, postchunking = false;
+    uint chunktrailers = 0;		// 1 + trailer lines after the last chunk
+    bool postchunking = false;
     const char *cmd = nullptr;
-    bool connclose = false, connkeepalive = false;
+    bool connkeepalive = false;
     char *data = nullptr;
     ulong datasz = 0, sz = 0;
     unique_ptr<char[]> fbuf;

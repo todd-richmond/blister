@@ -139,7 +139,9 @@ public:
     void format(const tchar *s);
     bool gmttime(void) const { return gmt.load(memory_order_relaxed); }
     void gmttime(bool b);
-    Level level(void) const { return lvl.load(memory_order_relaxed); }
+    __forceinline Level level(void) const {
+	return lvl.load(memory_order_relaxed);
+    }
     void level(Level l) { setlvl(ffd.lvl, l); }
     void level(const tchar *l) { level(str2enum(l)); }
     void mail(bool b) { setlvl(mailenable, b); }
@@ -219,8 +221,8 @@ public:
 #undef LOG_LEVEL_FN
 
     template<typename K, typename T> requires const_array<K>
-    __forceinline static constexpr auto kv(const K &key, T &&val) {
-	return kv(litview(key), std::forward<T>(val));
+    __forceinline static constexpr auto kv(K &&key, T &&val) {
+	return kv(litview(std::forward<K>(key)), std::forward<T>(val));
     }
     template<typename T>
     __forceinline static constexpr auto kv(tstring_view key, T &&val) {

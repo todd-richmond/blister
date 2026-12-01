@@ -60,11 +60,16 @@ public:
     bool set(const tchar *url);
     // in place decode returning the new length
     static size_t unescape(tchar *str, bool plus = true);
+#ifdef UNICODE
+    static size_t unescape(char *str, bool plus = true);
+#endif
     static void unescape(tstring &str, bool plus = true);
 
 private:
     tstring hoststr, protstr, rpath = T("/"), rquery;
     ushort portnum = 80;
+
+    template<class C> static size_t decode(C *str, bool plus);
 };
 
 // response headers in one reused buffer: too few to need hashing
@@ -126,9 +131,17 @@ public:
     }
     attrmap responses(void) const { return reshdrs.map(); }
 
+    // a control character in hdr or val fails the next request with EINVAL
     template<typename C>
     void header(tstring_view hdr, const C &val) {
-	hstrm.writev(hdr, T(": "), val, T("\r\n"));
+	const auto start = hstrm.size();
+
+	hstrm.writev(hdr, T(": "), val);
+	hdrbad |= ranges::any_of(tstring_view(hstrm.str() + start, (size_t)(
+	    hstrm.size() - start)), [](tchar c) {
+	    return ((tuchar)c < ' ' && c != '\t') || c == 0x7f;
+	});
+	hstrm.write(T("\r\n"));
     }
     void headers(tstring_view hdrs) { hstrm << hdrs; }
 
@@ -138,13 +151,18 @@ protected:
 
     static constexpr ulong Unknown = ~0UL;
 
-    // consumes hstrm; EINVAL if op or path could inject into the request
-    // line. A small body is appended, zeroing datasz
+    struct Method {
+	bool head = false, idem = false;
+	bool length = false;		// Content-Length even when empty
+    };
+
+    // EINVAL on header injection; consumes hstrm and small bodies (datasz 0)
     bool buildreq(string &out, const tchar *op, const tchar *path,
-	string_view host, bool keep, const void *data, ulong &datasz);
+	string_view host, bool keep, bool length, const void *data,
+	ulong &datasz);
+    static Method classify(const tchar *op);
     static string hosthdr(const Sockaddr &sa);
     static string hosthdr(const tstring &name, const URL &url);
-    static bool idempotent(const tchar *op);
 
     // result capacity for need bytes + NUL: exact when the length is known
     ulong capfor(ulong need, bool exact) const;
@@ -153,6 +171,7 @@ protected:
     bool resize(ulong newcap);
 
     tbufferstream hstrm;
+    bool hdrbad = false;
     char *result = nullptr;
     HTTPHeaders reshdrs;
     int sockerr = 0;
@@ -339,7 +358,6 @@ private:
  */
 class BLISTER AsyncHTTPClient: nocopy {
 public:
-    using attrmap = HTTPResponse::attrmap;
     using DispatchObjCB = DispatchObj::DispatchObjCB;
 
     // NOLINTNEXTLINE(misc-multiple-inheritance)
@@ -365,6 +383,9 @@ public:
 	    const tchar *op, const tchar *path, const void *data, ulong datasz);
 	void queue(void) { client->submit(*this); }
 	bool replayable(void) const { return idem || (!written && !uncertain); }
+	ulong unsent(void) const {
+	    return (ulong)req.size() + datasz - written;
+	}
 	// true if resubmitted to a client instead of completing
 	virtual bool resend(void) { return false; }
 
@@ -469,6 +490,7 @@ private:
     void complete(Request &r, int err);
     void connect(void);
     void connected(void);
+    void dialfail(const tchar *cmd, int e, const tstring &why);
     void down(int err, Down how);
     void drain(void);
     void enqueue(Request &r);
@@ -478,6 +500,7 @@ private:
     void opened(void);
     void resolved(void);
     void shake(void);
+    size_t sent(Request &r, size_t n);
     void submit(Request &r);
     // A-label for DNS, Host and SNI; empty if invalid
     static tstring hostname(const URL &url);
@@ -490,11 +513,13 @@ private:
     timing_t cstart = 0;
     atomic<uint> cto = 30 * 1000;
     unique_ptr<DispatchResolvAddr> dns;
+    const ObjectListNode<Sockaddr> *dialed = nullptr;
     bool growing = false, inreserve = false;
     vector<Request *> batch, inbox;
-    atomic<DispatchObj *> incall = nullptr;
+    atomic<const DispatchObj *> incaller = nullptr;
     SpinLock inlock;
     Intake &intake;
+    atomic<const Thread *> inthread = nullptr;	// self only within complete()
     HTTPParser<IOSocket> parser;
     atomic<uint> pending = 1;
     ushort port = 0;

@@ -58,7 +58,7 @@ protected:
 	};
 
 	if (!strcmp(path, "/pid")) {
-	    status(200, "text/plain", 0, nullptr, mpdspr().complete());
+	    status(200);
 	    *this << getpid();
 	    reply();
 	} else if (ranges::any_of(mppaths, [this](const char *p) {
@@ -77,7 +77,7 @@ protected:
 
 	for (ulong u = 0; u < len; ++u)
 	    sum += p[u];
-	status(200, "text/plain", 0, nullptr, mpdspr().complete());
+	status(200);
 	*this << name << ' ' << len << ' ' << sum;
 	reply();
 	return true;

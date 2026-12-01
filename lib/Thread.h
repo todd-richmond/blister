@@ -1153,7 +1153,7 @@ public:
 protected:
     tlskey_t key;
 
-    C *allocate(void) const {
+    __noinline C *allocate(void) const {
 	C *c = new C;
 
 	tls_set(key, c);

@@ -336,10 +336,8 @@ public:
 	    write((C)val);
 	} else if constexpr (is_integral_v<T>) {
 	    if constexpr (is_same_v<C, char> || is_same_v<C, wchar_t>) {
-		C buf[numeric_limits<T>::digits10 + 2];
-
-		// cppcheck-suppress uninitvar
-		write(buf, to_chars(buf, buf + std::size(buf), val).ptr - buf);
+		sb.template format<numeric_limits<T>::digits10 + 2>(
+		    [&](C *b, C *e) { return to_chars(b, e, val).ptr; });
 	    } else {
 		char nbuf[numeric_limits<T>::digits10 + 2];
 		C buf[std::size(nbuf)];
@@ -354,12 +352,10 @@ public:
 	    }
 	} else if constexpr (is_floating_point_v<T>) {
 	    if constexpr (is_same_v<C, char> || is_same_v<C, wchar_t>) {
-		C buf[40];
-
 		// %.6g like ostream; always fits
-		// cppcheck-suppress uninitvar
-		write(buf, to_chars(buf, buf + std::size(buf), val,
-		    chars_format::general, 6).ptr - buf);
+		sb.template format<40>([&](C *b, C *e) {
+		    return to_chars(b, e, val, chars_format::general, 6).ptr;
+		});
 	    } else {
 		char nbuf[40];
 		C buf[std::size(nbuf)];
@@ -433,6 +429,21 @@ private:
 	}
 	C back(void) const {
 	    return pcount() ? *(basic_stringbuf<C>::pptr() - 1) : C();
+	}
+	// f(first, last) formats in place, skipping a copy, and returns the end
+	template<size_t N, class F>
+	__forceinline void format(F f) {
+	    C *pp = basic_stringbuf<C>::pptr();
+	    C *ep = basic_stringbuf<C>::epptr();
+
+	    if (LIKELY((streamsize)N < ep - pp)) {
+		basic_stringbuf<C>::pbump((int)(f(pp, ep) - pp));
+	    } else {
+		C buf[N];
+
+		// cppcheck-suppress uninitvar
+		write(buf, f(buf, buf + N) - buf);
+	    }
 	}
 	basic_string_view<C> view(void) const {
 	    return { basic_stringbuf<C>::pbase(), (size_t)pcount() };

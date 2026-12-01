@@ -301,9 +301,9 @@ private:
     static tstring_view joinkey(tchar (&buf)[KEYSZ], tstring &str, const tchar
 	*sect, size_t slen, const tchar *key, size_t klen);
     static bool tobool(const tchar *s, size_t) {
-	tchar c = (tchar)totlower(*s);
+	const tchar c = (tchar)(*s | 0x20);
 
-	return c == 't' || c == 'y' || c == '1';
+	return c == 't' || c == 'y' || *s == '1';
     }
     static void trim(tstring_view &str);
 };

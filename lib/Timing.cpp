@@ -53,8 +53,11 @@ Timing::~Timing() {
 void Timing::add(const tchar *key, uint klen, strhash_t hash, timing_t diff) {
     uint idx = hash & (CACHESIZE - 1);
     Stats *stats;
-    const auto slot = ranges::lower_bound(Limits, diff) - Limits;
+    uint slot = 0;
 
+    // branch free: dispersed times mispredict a binary search
+    for (timing_t l : Limits)
+	slot += l < diff;
     stats = cache[idx].load(memory_order_acquire);
     // the adjacent slot absorbs a cache collision between 2 hot keys
     if (UNLIKELY(!(stats && stats->hash == hash)))
