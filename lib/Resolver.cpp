@@ -73,21 +73,19 @@ ResolverResponse ResolverResponse::aged(uint secs) const {
     auto p = make_shared_for_overwrite<uchar[]>(len);
     uchar *b = p.get();
     uint off = qend();
+    Record rec;
 
     memcpy(b, buf.get(), len);
-    for (uint n = ancount() + nscount() + be16(b + 10); off && n; --n) {
-	const uint t = skip_name(b, len, off);
+    for (uint n = off ? ancount() + nscount() + be16(b + 10) : 0; n &&
+	(off = record(off, rec)); --n) {
+	if (rec.type != (DNSType)41) {		// OPT TTL holds flags
+	    uchar *t = b + (rec.rdata.data() - buf.get()) - 6;
+	    const uint v = rec.ttl > secs ? rec.ttl - secs : 0;
 
-	if (!(off = rr_end(b, len, off)))
-	    break;
-	if (be16(b + t) != 41) {		// OPT TTL holds flags
-	    const uint ttl = be32(b + t + 4);
-	    const uint v = ttl > secs ? ttl - secs : 0;
-
-	    b[t + 4] = (uchar)(v >> 24);
-	    b[t + 5] = (uchar)(v >> 16);
-	    b[t + 6] = (uchar)(v >> 8);
-	    b[t + 7] = (uchar)v;
+	    t[0] = (uchar)(v >> 24);
+	    t[1] = (uchar)(v >> 16);
+	    t[2] = (uchar)(v >> 8);
+	    t[3] = (uchar)v;
 	}
     }
     r.buf = std::move(p);
@@ -107,9 +105,10 @@ ResolverResponse::Records ResolverResponse::answers(void) const {
 
 ResolverResponse::Records ResolverResponse::authority(void) const {
     uint off = qend();
+    Record rec;
 
     for (uint n = ancount(); off && n; --n)
-	off = rr_end(buf.get(), len, off);
+	off = record(off, rec);
     return off ? Records(*this, off, nscount()) : Records();
 }
 
@@ -208,15 +207,6 @@ uint ResolverResponse::record(uint off, Record &rec) const {
     rec.ttl = be32(b + toff + 4);
     rec.rdata = span<const uchar>(b + toff + 10, rdlen);
     return toff + 10 + rdlen;
-}
-
-// offset after the resource record starting at off, or 0 if malformed
-uint ResolverResponse::rr_end(const uchar *b, uint len, uint off) {
-    off = skip_name(b, len, off);
-    if (!off || off + 10 > len)
-	return 0;
-    off += 10 + be16(b + off + 8);
-    return off <= len ? off : 0;
 }
 
 // offset after the name starting at off, or 0 if malformed
@@ -750,7 +740,6 @@ private:
 
 	return secs ? e.resp.aged(secs) : e.resp;
     }
-    static void deliver(DispatchResolv *dr, const ResolverResponse &resp);
     // NXDOMAIN or NODATA; errors are never cached
     static bool denial(const ResolverResponse &r) {
 	return r.rcode() == 3 || !r.ancount();
@@ -1517,20 +1506,7 @@ ushort Resolver::Cache::newid(void) {
     return id;
 }
 
-void Resolver::Cache::deliver(DispatchResolv *dr,
-    const ResolverResponse &resp) {
-    while (dr) {
-	DispatchResolv *next = dr->nextwaiter;
-
-	dr->nextwaiter = nullptr;
-	dr->sendResponse(resp);
-	// cancel() may return and dr be freed once this reaches 0
-	dr->delivering.fetch_sub(1, memory_order_release);
-	dr = next;
-    }
-}
-
-// cancel() waits until deliver() is done with each waiter
+// cancel() waits until resolve() is done with each waiter
 DispatchResolv *Resolver::Cache::detach(Entry &e) {
     DispatchResolv *head = e.waiters;
 
@@ -1565,7 +1541,15 @@ void Resolver::Cache::resolve(ushort id, const ResolverResponse &resp,
 	direct.erase(dit);
     }
     lkr.unlock();
-    deliver(dr, resp);
+    while (dr) {
+	DispatchResolv *next = dr->nextwaiter;
+
+	dr->nextwaiter = nullptr;
+	dr->sendResponse(resp);
+	// cancel() may return and dr be freed once this reaches 0
+	dr->delivering.fetch_sub(1, memory_order_release);
+	dr = next;
+    }
 }
 
 Resolver::Resolver() = default;
@@ -1952,7 +1936,8 @@ void DispatchResolvAddr::answered(void) {
     for (const Leg &leg : legs) {
 	const ResolverResponse &r = leg.resp;
 
-	if (r.err() || (r.rcode() != 0 && r.rcode() != 3)) {
+	if (r.err() || (r.rcode() != 0 && r.rcode() != 3) || (!r.rcode() &&
+	    (uint)ranges::distance(r.answers()) != r.ancount())) {
 	    finish(r.err() ? r.err() : r.rcode() == 2 ? EAGAIN : EIO);
 	    return;
 	}

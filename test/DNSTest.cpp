@@ -17,6 +17,7 @@
 
 #include "stdapi.h"
 #include <fstream>
+#include <random>
 #include <source_location>
 #include "Config.h"
 #include "Dispatch.h"
@@ -169,6 +170,7 @@ private:
     void tcpconn(Socket &c);
     void tcploop(void);
     void udploop(void);
+    static void corrupt(vector<uchar> &v, uint qend, uint seed);
     static bool parse(const uchar *p, uint n, Query &q);
     static vector<uchar> build(const uchar *req, const Query &q, uint rcode,
 	bool tc, const vector<uchar> &an, uint ancount, const vector<uchar> &ns,
@@ -249,6 +251,26 @@ vector<uchar> FakeDNS::build(const uchar *req, const Query &q, uint rcode,
     return v;
 }
 
+// mutates bytes after the ID and question so the reply still matches its query
+void FakeDNS::corrupt(vector<uchar> &v, uint qend, uint seed) {
+    static constexpr uchar edge[] = {0, 1, 0x3f, 0x40, 0x80, 0xc0, 0xff};
+    mt19937 gen(seed);
+    const auto rng = [&gen] { return (uint)gen(); };
+    const uint n = rng() % 6;
+
+    for (uint u = 0; u < n; ++u) {
+	const uint h = rng() % 7;			// keep QDCOUNT intact
+	const uint at = rng() & 1 ? (h ? 5 + h : 3) : qend + rng() %
+	    (uint)(v.size() - qend);
+
+	v[at] = rng() & 1 ? edge[rng() % std::size(edge)] : (uchar)rng();
+    }
+    if (!(rng() & 7))
+	v[2] ^= 2;
+    if (!(rng() % 3))
+	v.resize(qend + rng() % (v.size() - qend + 1));
+}
+
 bool FakeDNS::handle(const uchar *p, uint n, bool tcp,
     vector<vector<uchar>> &out) {
     Query q;
@@ -302,6 +324,13 @@ bool FakeDNS::handle(const uchar *p, uint n, bool tcp,
     } else if (nm == "bigttl.test" || nm == "zerottl.test") {
 	rr(an, 1, nm[0] == 'b' ? 0x80000000U : 0, v4);
 	ancount = 1;
+    } else if (nm.ends_with(".corrupt.test")) {
+	rr(an, 5, 60, {1, 'x', 0xc0, 0x0c});
+	rr(an, 1, 60, v4);
+	rr(an, 28, 60, v6);
+	ancount = 3;
+	soa(ns, 60, 30);
+	nscount = 1;
     } else if (nm == "partial.test") {
 	rr(an, 1, 60, v4);
 	ancount = 2;
@@ -338,6 +367,9 @@ bool FakeDNS::handle(const uchar *p, uint n, bool tcp,
 	out.back() = build(p, q, rcode, true, {}, 0, ns, nscount);
 	++ntc;
     }
+    if (nm.ends_with(".corrupt.test"))
+	corrupt(out.back(), q.qend, (uint)strtoul(nm.c_str(), nullptr, 10) * 2 +
+	    (tcp ? 1U : 0U));
     return true;
 }
 
@@ -556,6 +588,22 @@ static void test_packets(void) {
     expect(r2.answers().begin()->ttl == 0xfffffffeU);
     expect(a_ip(r2) == "1.2.3.4");
     expect(r3.answers().empty());
+    for (uint n = 0; n <= sizeof (pkt); ++n) {	// every prefix and bad byte
+	const ResolverResponse rp(pkt, n);
+	vector<uchar> bad(pkt, pkt + sizeof (pkt));
+
+	expect(rp.answers().empty() == (n < sizeof (pkt)));
+	expect(rp.authority().empty());
+	if (n < sizeof (pkt)) {
+	    bad[n] = 0xff;
+
+	    const ResolverResponse rb(bad.data(), (uint)bad.size());
+
+	    expect(ranges::distance(rb.answers()) <= 1);
+	    expect(rb.qend() <= bad.size());
+	    expect(ranges::distance(rb.authority()) <= 1);
+	}
+    }
     expect(none.rcode() == -1 && !none.tc() && none.istempfail());
     d = pkt + 12;
     len = 3;
@@ -789,6 +837,40 @@ static void test_addr(void) {
 	T("192.0.2.1"));
 }
 
+// corrupt replies must complete without crashing or reading out of bounds
+static void test_corrupt(void) {
+    static constexpr uint N = 1500;
+    DispatchResolvAddr &ra = keep<DispatchResolvAddr>(*res);
+    string dom;
+    SockaddrList list;
+
+    for (uint pass = 0; pass < 2; ++pass) {
+	if (pass)
+	    this_thread::sleep_for(chrono::milliseconds(1100));	// cache ages
+	for (uint i = 0; i < N; ++i) {
+	    const string name = format("{}.corrupt.test", i);
+	    const ResolverResponse r = ask(name.c_str(), i % 3 ? DNSType::A :
+		DNSType::AAAA, i % 5 ? DNSMode::UDP : DNSMode::TCP, true);
+
+	    for (const auto &records : {r.answers(), r.authority()}) {
+		for (const auto &rr : records) {
+		    const uchar *p = rr.rdata.data();
+		    uint len = (uint)rr.rdata.size();
+
+		    (void)r.dn_expand(p, len, dom);
+		}
+	    }
+	    expect(r.qend() <= r.getLen() && r.rcode_str());
+	}
+    }
+    for (uint i = 0; i < 200; ++i) {
+	Waiter &w = keep<Waiter>(*dsp);
+
+	ra.lookup(Waiter::done, w, list, format("{}.corrupt.test", N + i), 80);
+	expect(w.wait());
+    }
+}
+
 static int unit(void) {
     Config cfg;
     Dispatcher d(cfg);
@@ -836,6 +918,7 @@ static int unit(void) {
     test_edns(dns, plain);
     test_ids(dns);
     test_addr();
+    test_corrupt();
     d.stop();
     kept.clear();
     (void)tunlink(hosts.c_str());

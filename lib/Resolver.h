@@ -133,7 +133,6 @@ private:
     // fills rec from the record at off; returns the next offset, 0 if bad
     uint record(uint off, Record &rec) const;
 
-    static __forceinline uint rr_end(const uchar *b, uint len, uint off);
     static __forceinline uint skip_name(const uchar *b, uint len, uint off);
 
     shared_ptr<const uchar[]> buf;
