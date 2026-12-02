@@ -870,7 +870,7 @@ bool HTTPClient::send(const tchar *op, const tchar *path, const void *data,
 
 	    msg.msg_iov = iov;
 	    msg.msg_iovlen = datasz ? 2 : 1;
-	    const ssize_t n = sock.sendmsg(msg, sock.layer() ? 0 : MSG_NOSIGNAL);
+	    const ssize_t n = sock.sendmsg(msg);
 
 	    sent = n > 0;
 	    off = sent ? (size_t)n : 0;
@@ -1036,28 +1036,25 @@ bool HTTPClient::transmit(const void *data, ulong datasz, size_t &off) {
     return true;
 }
 
-void AsyncHTTPClient::Request::result_grow(DispatchObjCB cb, DispatchObj &co,
-    char *, uint, uint newsize) {
+void AsyncHTTPClient::Request::result_grow(DispatchCallback cb, char *, uint,
+    uint newsize) {
     resize(newsize);
-    cb(&co);
+    cb();
 }
 
-void AsyncHTTPClient::Request::send(DispatchObjCB cb, DispatchObj &co,
-    AsyncHTTPClient &c, const tchar *op, const tchar *path, const void *data,
-    ulong len) {
-    if (!setup(cb, co, c, op, path, data, len))
+void AsyncHTTPClient::Request::send(DispatchCallback cb, AsyncHTTPClient &c,
+    const tchar *op, const tchar *path, const void *data, ulong len) {
+    if (!setup(cb, c, op, path, data, len))
 	return;
     c.acquire();
     c.submit(*this);
 }
 
-bool AsyncHTTPClient::Request::setup(DispatchObjCB cb, DispatchObj &co,
-    AsyncHTTPClient &c, const tchar *op, const tchar *path, const void *data,
-    ulong len) {
+bool AsyncHTTPClient::Request::setup(DispatchCallback cb, AsyncHTTPClient &c,
+    const tchar *op, const tchar *path, const void *data, ulong len) {
     const Method m = classify(op);
 
-    done = cb;
-    caller = &co;
+    caller = cb;
     client = &c;
     datap = data;
     datasz = len;
@@ -1066,8 +1063,8 @@ bool AsyncHTTPClient::Request::setup(DispatchObjCB cb, DispatchObj &co,
     written = 0;
     reset();
     if (!buildreq(req, op, path, c.host, true, m.length, data, datasz)) {
-	caller = nullptr;
-	co.ready(cb);
+	caller = {};
+	cb.ready();
 	return false;
     }
     head = m.head;
@@ -1086,7 +1083,7 @@ AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url,
     Timing *tm): name(hostname(url)), host(HTTPResponse::hosthdr(name, url)),
     intake(*new Intake(*s, *this)), parser(*s), port(url.port()), sock(*s),
     timing(tm) {
-    dns = make_unique<DispatchResolvAddr>(intake, r);
+    dns = make_unique<Resolver::Addr>(intake, r);
     if (timing)
 	keys(name);
 }
@@ -1110,22 +1107,19 @@ void AsyncHTTPClient::complete(Request &r, int err) {
     if (r.resend())
 	return;
 
-    DispatchObj *co = r.caller;
-    const auto cb = r.done;
+    const DispatchCallback co = exchange(r.caller, {});
 
-    r.caller = nullptr;
-    r.done = nullptr;
-    if (!co->grouped(sock)) {
-	co->ready(cb);
+    if (!co.object()->grouped(sock)) {
+	co.ready();
 	return;
     }
     // a caller in this group runs now and its resubmit skips the intake
     const DispatchObj *pc = incaller.load(memory_order_relaxed);
     const Thread *pt = inthread.load(memory_order_relaxed);
 
-    incaller.store(co, memory_order_relaxed);
+    incaller.store(co.object(), memory_order_relaxed);
     inthread.store(Thread::current(), memory_order_relaxed);
-    cb(co);
+    co();
     incaller.store(pc, memory_order_relaxed);
     inthread.store(pt, memory_order_relaxed);
 }
@@ -1136,8 +1130,7 @@ void AsyncHTTPClient::connect(void) {
     if (timing)
 	cstart = Timing::now();
     if (dns)
-	dns->lookup(Intake::resolved, intake, addrs, tstringtoastring(name),
-	    port);
+	dns->lookup({ intake, Intake::resolved }, tstringtoastring(name), port);
     else
 	sock.connect(addr, cto);
 }
@@ -1175,10 +1168,10 @@ void AsyncHTTPClient::connected(void) {
 void AsyncHTTPClient::dialfail(const tchar *cmd, int e, const tstring &why) {
     dlogi(Log::mod(T("http")), Log::cmd(cmd), Log::kv(T("addr"), addr.str()),
 	Log::error(why));
-    if (dialed && (dialed = dialed->next) != nullptr) {
+    if (dns && ++dialed < dns->addresses().size()) {
 	sock.cancel();
 	(void)sock.close();
-	addr = dialed->val;
+	addr = dns->addresses()[dialed];
 	sock.connect(addr, cto);
 	return;
     }
@@ -1217,8 +1210,8 @@ void AsyncHTTPClient::resolved(void) {
 	down(e, Down::Fail);
 	return;
     }
-    dialed = addrs.peek();
-    addr = dialed->val;
+    dialed = 0;
+    addr = dns->addresses()[0];
     sock.connect(addr, cto);
 }
 
@@ -1400,7 +1393,8 @@ AsyncHTTPClient::Step AsyncHTTPClient::reserve(Request &r, ulong newcap) {
 
     r.cap = newcap;
     growing = inreserve = true;
-    r.result_grow(IOSocket::ongrown, sock, r.result, (uint)r.sz, (uint)newcap);
+    r.result_grow({ sock, IOSocket::ongrown }, r.result, (uint)r.sz,
+	(uint)newcap);
     inreserve = false;
     // cppcheck-suppress knownConditionTrueFalse
     if (growing)
@@ -1426,7 +1420,7 @@ void AsyncHTTPClient::status(tostream &out, uint indent) const {
 void AsyncHTTPClient::submit(Request &r) {
     bool wake;
 
-    if (incaller.load(memory_order_relaxed) == r.caller &&
+    if (incaller.load(memory_order_relaxed) == r.caller.object() &&
 	inthread.load(memory_order_relaxed) == Thread::current()) {
 	enqueue(r);
 	return;

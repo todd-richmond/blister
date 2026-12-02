@@ -29,7 +29,6 @@ enum class DNSClass: ushort { INTERNET = 1, CH = 3, HS = 4, ANY = 255 };
 
 enum class DNSMode: ushort { UDP, TCP };
 
-class DispatchResolv;
 class PrometheusWriter;
 
 // A DNS response packet, or the error that prevented one
@@ -39,6 +38,7 @@ public:
 
     struct Record {
 	DNSClass dnsclass = DNSClass::INTERNET;
+	uint name = 0;			// owner name offset
 	span<const uchar> rdata;
 	uint ttl = 0;
 	DNSType type = DNSType::A;
@@ -118,6 +118,8 @@ public:
     bool istempfail(void) const {
 	return error || len < HDRLEN || rcode() == 2;
     }
+    // lowercased dn_expand of the name at p within the packet
+    bool name(const uchar *p, string &domain) const;
     uint nscount(void) const;
     // offset after the question section, 0 if malformed
     uint qend(void) const;
@@ -128,8 +130,11 @@ public:
 private:
     friend class Resolver;
 
-    // copy with each TTL reduced by secs for answers served from a cache
-    ResolverResponse aged(uint secs) const;
+    // lowercases the question so 0x20 randomized replies match the cache
+    ResolverResponse(const uchar *data, uint size, uint qend);
+
+    // copy with each TTL reduced by secs, or set to stale for stale answers
+    ResolverResponse aged(uint secs, uint stale = 0) const;
     // fills rec from the record at off; returns the next offset, 0 if bad
     uint record(uint off, Record &rec) const;
 
@@ -142,13 +147,22 @@ private:
 
 /*
  * Asynchronous caching resolver. Config section dns.resolver.<name>:
- * nameservers (comma list, default resolv.conf), search, ndots, hosts (file),
- * balance, retransmit, timeout (seconds), edns, ednssize, cachetime (max
- * minutes), mincachetime, negcachetime (seconds), cachesize (entries),
- * udpsockets and tcpsockets per server (default 1). Cache hits age TTLs
+ * resolvconf (file, Unix default /etc/resolv.conf, Windows adapters),
+ * nameservers (comma list, default resolvconf), search, ndots, hosts (file),
+ * reload (seconds between file checks, 0 off), addrconfig, balance,
+ * randomcase (0x20 UDP names), retransmit, timeout (seconds), edns, ednssize,
+ * cachetime (max minutes), mincachetime, negcachetime (seconds), cachesize
+ * (entries), prefetch, prefetchhits (min hits per answer), servestale,
+ * maxstale (seconds), udpsockets and tcpsockets per server (default 1). Cache
+ * hits age TTLs
  */
 class BLISTER Resolver: nocopy {
 public:
+    class Addr;
+    class MX;
+    class Name;
+    class Request;
+
     Resolver();
     ~Resolver();
 
@@ -168,8 +182,6 @@ private:
     class Mux;
     class Query;
     class SysConfig;
-    friend class DispatchResolv;
-    friend class DispatchResolvAddr;
 
     // UTF-8 <-> ACE conversion; empty on failure or when unsupported
     static string idn(string_view domain, bool ace);
@@ -177,94 +189,150 @@ private:
     unique_ptr<Impl> impl;
 };
 
-class BLISTER DispatchResolv: public DispatchObj {
+class BLISTER Resolver::Request: public DispatchObj {
 public:
-    explicit DispatchResolv(Resolver &r): DispatchObj(r.dispatcher()),
+    explicit Request(Resolver &r): DispatchObj(r.dispatcher()), resolver(r) {}
+    Request(DispatchObj &parent, Resolver &r): DispatchObj(child, parent),
 	resolver(r) {}
-    DispatchResolv(DispatchObj &parent, Resolver &r):
-	DispatchObj(child, parent), resolver(r) {}
-    ~DispatchResolv() override { DispatchResolv::cancel(); }
+    ~Request() override { Request::cancel(); }
 
     void cancel(void) override;
-    // cb runs on co with *out set; tcpfallback retries truncated UDP over TCP
-    void query(DispatchObjCB cb, DispatchObj &co, ResolverResponse *out,
-	DNSMode mode, string_view qname, DNSType qtype = DNSType::A,
+    // cb runs with *out set; tcpfallback retries truncated UDP over TCP
+    void query(DispatchCallback cb, ResolverResponse *out, DNSMode mode,
+	string_view qname, DNSType qtype = DNSType::A,
 	DNSClass qclass = DNSClass::INTERNET, bool tcpfallback = false);
 
 private:
-    friend class Resolver::Cache;
+    friend class Cache;
 
     struct Entry;
 
     void sendResponse(const ResolverResponse &resp);
-    DSP_DECLARE(DispatchResolv, tcpquery);
+    DSP_DECLARE(Request, tcpquery);
 
-    DispatchObj *caller = nullptr;
-    DispatchObjCB caller_cb = nullptr;
+    DispatchCallback caller;
     atomic<uint> delivering = 0;	// wakeups in flight outside the lock
     Entry *entry = nullptr;
     bool fallback = false;
-    DispatchResolv *nextwaiter = nullptr;
+    Request *nextwaiter = nullptr;
     ResolverResponse *o_resp = nullptr;
     Resolver &resolver;
 };
 
 /*
- * Resolve a host to A then AAAA addresses: IP literals, hosts file, search
- * list and ndots. The result keeps the requested name for TLS identity.
+ * Resolve a host to RFC 6724 ordered addresses: IP literals, hosts file,
+ * localhost, the host's own name, then A/AAAA queries for configured families
+ * over the search list. The result keeps the requested name for TLS identity.
  */
-class BLISTER DispatchResolvAddr: public DispatchObj {
+class BLISTER Resolver::Addr: public DispatchObj {
 public:
-    explicit DispatchResolvAddr(Resolver &r): DispatchObj(r.dispatcher()),
+    explicit Addr(Resolver &r): DispatchObj(r.dispatcher()),
 	legs{{{*this, r, DNSType::A}, {*this, r, DNSType::AAAA}}},
 	resolver(r) {}
-    DispatchResolvAddr(DispatchObj &parent, Resolver &r): DispatchObj(child,
-	parent), legs{{{*this, r, DNSType::A}, {*this, r, DNSType::AAAA}}},
+    Addr(DispatchObj &parent, Resolver &r): DispatchObj(child, parent),
+	legs{{{*this, r, DNSType::A}, {*this, r, DNSType::AAAA}}},
 	resolver(r) {}
-    ~DispatchResolvAddr() override { DispatchResolvAddr::cancel(); }
+    ~Addr() override { Addr::cancel(); }
 
+    const vector<Sockaddr> &addresses(void) const { return addrs; }
     int err(void) const { return result; }
     void cancel(void) override;
-    // cb runs on co once out holds the addresses; err() is set when empty
-    void lookup(DispatchObjCB cb, DispatchObj &co, SockaddrList &out,
-	string_view host, ushort port = 0);
+    // err() is set when addresses() is empty
+    void lookup(DispatchCallback cb, string_view host, ushort port = 0);
 
 private:
     // ready() coalesces per object so each lookup needs its own
     class Leg: public DispatchObj {
     public:
-	Leg(DispatchResolvAddr &p, Resolver &r, DNSType t):
-	    DispatchObj(child, p), dr(p, r), owner(p), type(t) {}
+	Leg(Addr &p, Resolver &r, DNSType t): DispatchObj(child, p), dr(p, r),
+	    owner(p), type(t) {}
 
 	DSP_DECLARE(Leg, done) {
 	    finished = true;
 	    owner.answered();
 	}
 
-	DispatchResolv dr;
+	bool active = true;
+	Request dr;
 	bool finished = false;
-	DispatchResolvAddr &owner;
+	Addr &owner;
 	ResolverResponse resp;
 	DNSType type;
     };
 
-    void add(Sockaddr sa);
     void answered(void);
-    void finish(int e) {
-	result = e;
-	caller->ready(caller_cb);
-    }
+    // addresses owned by the question name or its CNAME chain
+    uint collect(const Leg &leg);
+    void finish(int e);
     void send(void);
 
-    DispatchObj *caller = nullptr;
-    DispatchObjCB caller_cb = nullptr;
+    vector<Sockaddr> addrs;
+    DispatchCallback caller;
     string host;
     size_t idx = 0;
+    size_t invalid = 0;			// names too long to query
     array<Leg, 2> legs;
+    DNSMode mode = DNSMode::UDP;
     vector<string> names;
-    SockaddrList *o_list = nullptr;
     ushort port = 0;
     Resolver &resolver;
+    int result = 0;
+    bool servfail = false;
+};
+
+/*
+ * Mail exchangers by preference with equal preferences shuffled. A domain
+ * without MX records is its own exchanger (RFC 5321 5.1); a null MX (RFC 7505)
+ * sets ENODATA and NXDOMAIN ENOENT
+ */
+class BLISTER Resolver::MX: public DispatchObj {
+public:
+    explicit MX(Resolver &r): DispatchObj(r.dispatcher()), dr(*this, r) {}
+    MX(DispatchObj &parent, Resolver &r): DispatchObj(child, parent),
+	dr(*this, r) {}
+    ~MX() override { MX::cancel(); }
+
+    int err(void) const { return result; }
+    const vector<string> &hosts(void) const { return hostv; }
+    void cancel(void) override;
+    // err() is set when hosts() is empty
+    void lookup(DispatchCallback cb, string_view domain);
+
+private:
+    DSP_DECLARE(MX, done);
+
+    DispatchCallback caller;
+    string domain;
+    Request dr;
+    vector<string> hostv;
+    ResolverResponse resp;
+    int result = 0;
+};
+
+// Reverse lookup of an address: hosts file, then an in-addr/ip6.arpa PTR query
+class BLISTER Resolver::Name: public DispatchObj {
+public:
+    explicit Name(Resolver &r): DispatchObj(r.dispatcher()),
+	dr(*this, r), resolver(r) {}
+    Name(DispatchObj &parent, Resolver &r): DispatchObj(child, parent),
+	dr(*this, r), resolver(r) {}
+    ~Name() override { Name::cancel(); }
+
+    int err(void) const { return result; }
+    const string &name(void) const { return host; }
+    void cancel(void) override;
+    // err() is set when name() is empty
+    void lookup(DispatchCallback cb, const Sockaddr &addr);
+
+private:
+    DSP_DECLARE(Name, done);
+
+    DispatchCallback caller;
+    Request dr;
+    string host;
+    string qname;
+    Resolver &resolver;
+    ResolverResponse resp;
     int result = 0;
 };
 

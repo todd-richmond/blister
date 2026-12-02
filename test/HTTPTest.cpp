@@ -156,7 +156,7 @@ void HTTPTest::AsyncClient::go(void) {
 	return;
     }
     begin = Timing::now();
-    req.send(done, *this, client, T("POST"), URI, dbuf, dsz);
+    req.send({ *this, done }, client, T("POST"), URI, dbuf, dsz);
 }
 
 int SyncClient::onStart(void) {
@@ -226,7 +226,7 @@ public:
 	client(*this, r, URL(url.c_str())), cv(mtx), req(*this) {}
 
     bool get(void) {
-	req.send(done, *this, client, T("GET"), T("/"));
+	req.send({ *this, done }, client, T("GET"), T("/"));
 
 	const Locker lkr(mtx);
 
@@ -305,6 +305,7 @@ static int unit(HTTPTest &ht, Config &cfg) {
     fetch("http", longidn, "", EINVAL);
     cfg.set(T("tls.enable"), true, HTTPServerSocket::section());
     cfg.set(T("tls.verify"), false, HTTPServerSocket::section());
+    cfg.set(T("tls.sshkey"), false, HTTPServerSocket::section());
     if (TLSContext::client().init(cfg, HTTPServerSocket::section(), err) &&
 	HTTPTLSServer::tlsctx.init(cfg, HTTPServerSocket::section(), err))
 	fetch("https", "local.test", "local.test");
@@ -406,6 +407,7 @@ int tmain(int argc, const tchar * const argv[]) {
 	// test servers use self-signed certs
 	config.set(T("tls.enable"), true, HTTPServerSocket::section());
 	config.set(T("tls.verify"), false, HTTPServerSocket::section());
+	config.set(T("tls.sshkey"), false, HTTPServerSocket::section());
 	if (!TLSContext::client().init(config, HTTPServerSocket::section(),
 	    err) || (server && !HTTPTLSServer::tlsctx.init(config,
 	    HTTPServerSocket::section(), err))) {

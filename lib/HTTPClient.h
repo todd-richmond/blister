@@ -358,8 +358,6 @@ private:
  */
 class BLISTER AsyncHTTPClient: nocopy {
 public:
-    using DispatchObjCB = DispatchObj::DispatchObjCB;
-
     // NOLINTNEXTLINE(misc-multiple-inheritance)
     class BLISTER Request: public DispatchObj, public HTTPResponse {
     public:
@@ -369,17 +367,16 @@ public:
 	// NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method)
 	virtual void reset(void) { HTTPResponse::reset(); }
 	// data must remain valid until the callback is called
-	void send(DispatchObjCB cb, DispatchObj &co, AsyncHTTPClient &client,
-	    const tchar *op, const tchar *path, const void *data = nullptr,
-	    ulong datasz = 0);
+	void send(DispatchCallback cb, AsyncHTTPClient &client, const tchar *op,
+	    const tchar *path, const void *data = nullptr, ulong datasz = 0);
 	void set_logprefix(const tchar *prefix) { logprefix = prefix; }
 
     protected:
 	// grow result to newsize keeping keepsize bytes of old
-	virtual void result_grow(DispatchObjCB cb, DispatchObj &co, char *old,
-	    uint keepsize, uint newsize);
+	virtual void result_grow(DispatchCallback cb, char *old, uint keepsize,
+	    uint newsize);
 
-	bool setup(DispatchObjCB cb, DispatchObj &co, AsyncHTTPClient &client,
+	bool setup(DispatchCallback cb, AsyncHTTPClient &client,
 	    const tchar *op, const tchar *path, const void *data, ulong datasz);
 	void queue(void) { client->submit(*this); }
 	bool replayable(void) const { return idem || (!written && !uncertain); }
@@ -395,8 +392,7 @@ public:
 	friend class AsyncHTTPClient;
 
 	AsyncHTTPClient *client = nullptr;
-	DispatchObj *caller = nullptr;
-	DispatchObjCB done = nullptr;
+	DispatchCallback caller;
 	const void *datap = nullptr;
 	string req;
 	ulong datasz = 0, written = 0;
@@ -507,13 +503,12 @@ private:
 
     const tstring name;
     const string host;
-    SockaddrList addrs;
     tstring ckey;
     atomic<ulong> connects = 0;
     timing_t cstart = 0;
     atomic<uint> cto = 30 * 1000;
-    unique_ptr<DispatchResolvAddr> dns;
-    const ObjectListNode<Sockaddr> *dialed = nullptr;
+    unique_ptr<Resolver::Addr> dns;
+    size_t dialed = 0;
     bool growing = false, inreserve = false;
     vector<Request *> batch, inbox;
     atomic<const DispatchObj *> incaller = nullptr;

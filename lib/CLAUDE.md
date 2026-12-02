@@ -13,7 +13,7 @@
 - TLS uses `Sockaddr::requestedhost()` for DNS identity, otherwise the peer IP; never use the display/reverse name. Endpoint equality omits DNS identity, so check it separately on reuse. OpenSSL connections retain `SSL_CTX`; callback state must live with that context.
 - For EINTR retries on a finite deadline, capture the start/deadline before blocking; skip clocks for zero/infinite waits and avoid rereading after success or final timeout.
 - Automatic HTTP retries must not replay non-idempotent requests after known or uncertain write progress; a TLS write can send data without reporting plaintext bytes.
-- Async SMTP only makes recipient/final reply waits asynchronous. Parse incrementally without blocking on the dispatcher or requiring the whole reply batch to fit in the stream buffer.
+- Async SMTP holds a transaction in `bstrm` (`Expect::end` offsets, `released` sent): pipelined only the DATA message, `serial` (no PIPELINING) every command; `release()` sends the next reply's bytes, gating the message on its 354. LMTP end replies expand in `tally()`. Parse incrementally without blocking on the dispatcher or requiring the whole reply batch to fit in the stream buffer.
 - Server reply iovecs borrow their buffers until send completion. Keep mapped POST data alive through completion/destruction; use `bufferstream::view()` for length-delimited output.
 
 ## String literal fast paths (`stdapi.h`)

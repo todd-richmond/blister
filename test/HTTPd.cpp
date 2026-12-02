@@ -33,6 +33,7 @@ static bool init(Config &cfg, int argc, const tchar * const *argv,
 	    cfg.set(T("host"), addr, HTTPServerSocket::section());
 	} else if (!tstrcmp(argv[i], T("-s"))) {
 	    cfg.set(T("tls.enable"), true, HTTPServerSocket::section());
+	    cfg.set(T("tls.sshkey"), false, HTTPServerSocket::section());
 	}
     }
     if (!HTTPTLSServer::tlsctx.init(cfg, HTTPServerSocket::section(), err)) {

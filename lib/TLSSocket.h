@@ -35,8 +35,8 @@ struct ssl_ctx_st;
  * OpenSSL (Windows: SChannel) context configured by "tls.*" keys. layer()
  * makes a connected Socket TLS: run Socket::handshake() or
  * DispatchIOSocket::handshake() next. A server without tls.certfile
- * self-signs tls.keyfile, a PEM ~/.ssh/id_* key or an ephemeral EC key
- * (Windows: a persisted "Blister TLS" CNG key). Clients verify the peer's
+ * self-signs tls.keyfile, a PEM ~/.ssh/id_* key unless tls.sshkey is false,
+ * or an ephemeral EC key (Windows: a persisted "Blister TLS" CNG key). Clients verify the peer's
  * chain against the system or tls.cacert* CAs and its host name or IP unless
  * tls.verify is false and resume sessions per host and peer address. init()
  * may be called again to reload. Built without TLS, a server init() with
@@ -162,25 +162,38 @@ private:
 
 /*
  * SMTP client (B is SMTPClient or AsyncSMTPClient) with implicit TLS (SMTPS)
- * when tls(true) or sect.tls.enable is set. ehlo() and lhlo() run STARTTLS
- * and greet again when starttls(true) or sect.starttls.enable is set and
- * fail if the server does not offer it
+ * when tls(true), sect.tls.enable or, if neither is set, port 465 (RFC 8314).
+ * ehlo() and lhlo() run STARTTLS and greet again when starttls(true) or
+ * sect.starttls.enable is set and fail if the server does not offer it
  */
 template<class B>
 class SMTPTLSClientT: public B {
 public:
-    using B::B;
+    explicit SMTPTLSClientT(TLSContext &ctx = TLSContext::client())
+	requires default_initializable<B>: tctx(&ctx) {}
+    template<class P> requires constructible_from<B, P &>
+    explicit SMTPTLSClientT(P &p, TLSContext &ctx = TLSContext::client()):
+	B(p), tctx(&ctx) {}
+    template<class P> requires constructible_from<B, P &, Resolver &>
+    SMTPTLSClientT(P &p, Resolver &r, TLSContext &ctx = TLSContext::client()):
+	B(p, r), tctx(&ctx) {}
 
     void configure(const Config &cfg, const tchar *sect) {
-	implicit = cfg.get(T("tls.enable"), false, sect);
+	if (cfg.exists(T("tls.enable"), sect))
+	    implicit = cfg.get(T("tls.enable"), false, sect);
 	upgrade = cfg.get(T("starttls.enable"), false, sect);
     }
+    using B::ehlo;
+    using B::lhlo;
+
     void context(TLSContext &ctx) { tctx = &ctx; }
     bool ehlo(const tchar *domain = nullptr) { return greet(false, domain); }
     bool lhlo(const tchar *domain = nullptr) { return greet(true, domain); }
     bool secure(void) const { return this->sock.layer() != nullptr; }
     // STARTTLS now: send EHLO again for the new extensions
     bool starttls(void);
+    bool starttls(DispatchCallback cb)
+	requires derived_from<B, AsyncSMTPClient> { return B::starttls(cb); }
     // STARTTLS in later ehlo() and lhlo() calls
     void starttls(bool on) { upgrade = on; }
     // implicit TLS for later connects
@@ -189,14 +202,22 @@ public:
 protected:
     // NOLINTNEXTLINE(portability-template-virtual-member-function)
     bool onconnect(void) override {
-	return !implicit || tctx->handshake(this->sock, this->peer);
+	return !implicit.value_or(this->peer.port() == 465) ||
+	    tctx->layer(this->sock, TLSContext::sni(this->peer).c_str());
     }
+    // NOLINTNEXTLINE(portability-template-virtual-member-function)
+    bool tlslayer(void) override {
+	return tctx->layer(this->sock, TLSContext::sni(this->peer).c_str());
+    }
+    // NOLINTNEXTLINE(portability-template-virtual-member-function)
+    bool tlswanted(void) const override { return upgrade && !secure(); }
 
 private:
     bool greet(bool lmtp, const tchar *domain);
 
-    TLSContext *tctx = &TLSContext::client();
-    bool implicit = false, upgrade = false;
+    TLSContext *tctx;
+    optional<bool> implicit;
+    bool upgrade = false;
 };
 
 using AsyncSMTPTLSClient = SMTPTLSClientT<AsyncSMTPClient>;

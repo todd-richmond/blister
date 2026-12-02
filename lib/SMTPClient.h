@@ -22,6 +22,7 @@
 #include <fstream>
 #include <memory_resource>
 #include "Dispatch.h"
+#include "Resolver.h"
 
 class BLISTER RFC821Addr: nocopy {
 public:
@@ -112,6 +113,9 @@ private:
 
 class BLISTER SMTPClient: nocopy {
 public:
+    // RFC 5321 4.5.3.2 allows up to 10 minutes per reply
+    static constexpr uint DefaultTimeout = 5 * 60 * 1000;
+
     virtual ~SMTPClient() = default;
 
     int code(void) const { return atoi<int>(sts.c_str()); }
@@ -219,7 +223,7 @@ public:
     bool quit(void);
     bool rset(void) { pipelined = false; return cmd(T("RSET")); }
     // applies to the current and later connections
-    void timeout(uint rto, uint wto = SOCK_INFINITE) {
+    void timeout(uint rto, uint wto = DefaultTimeout) {
 	rtmo = rto;
 	wtmo = wto;
 	sock.rtimeout(rto);
@@ -234,8 +238,13 @@ public:
     static const tchar *section(void) { return T("smtp"); }
 
 protected:
-    // after each connect before the greeting, such as to start TLS
+    // install a layer such as TLS before the greeting; connect runs its
+    // handshake
     virtual bool onconnect(void) { return true; }
+    // a TLS layer for the handshake after a STARTTLS 220
+    virtual bool tlslayer(void) { return false; }
+    // ehlo() and lhlo() continue with STARTTLS
+    virtual bool tlswanted(void) const { return false; }
 
     tstring exts, multi, sts;
     Sockaddr peer;
@@ -278,19 +287,32 @@ private:
     bool finish(tstring_view c);
     bool fits(size_t sz);
     bool genboundary(void);
+    void greeted(tstring_view c);
     tstring hdraddr(const RFC822Addr &addr, uint u, const tstring &orig,
 	const tstring &sent) const;
     string hdrtext(const tchar *s) const;
+    // bytes for the next reply are still in bstrm
+    bool held(void) const {
+	return gotn < expectv.size() && expectv[gotn].end > released;
+    }
     bool hello(tstring_view c, const tchar *domain);
+    void hold(void) {
+	serial = pipelined = true;
+	strm = &bstrm;
+    }
     bool masked(const RFC822Addr &addr);
     bool rawdata(tstring_view msg);
     bool rcptcmd(tstring &id, const tchar *parms);
     bool rcptsok(void);
     void recip(const tchar *hdr, const vector<tstring> &v);
+    // the held bytes for expectv[gotn]: 1 sent, 0 DATA refused, -1 caller
+    // must close
+    int release(void);
     bool replies(void);
     bool reply(void);
     // the line in sts: 1 ends a reply, 0 more follow, -1 invalid
     int replyline(void);
+    void reset(void);
     bool sendchunk(bool last);
     bool sendcmd(tstring_view s1, const tchar *s2, int retcode, bool check);
     bool sendend(tstring_view c);
@@ -298,6 +320,8 @@ private:
     bool startdata(void);
     bool stuff(const void *p, size_t sz, bool dotstuff = true);
     void tally(void);
+    void unhold(void);
+    bool verify(const RFC822Addr &addr, const tchar *parms);
     static size_t barelfs(const char *p, const char *end);
     static string base64line(string_view in);
     static void encodedwords(string &out, string_view text);
@@ -320,8 +344,10 @@ private:
 	tstring rcpt;
 	int code;
 	bool delivery;
+	size_t end;			// bstrm offset after its held bytes
     };
     vector<tstring> acceptedv;
+    bool asyncdata = false;		// hold a transaction for a reply wait
     tstring badsts;
     size_t bdatsz = 0;
     vector<tstring> bccv;
@@ -341,69 +367,167 @@ private:
     bool pipelined = false;
     size_t refused = 0;
     vector<pair<tstring, tstring>> rejectedv;
+    size_t released = 0;		// bstrm bytes sent
     uint rlines = 0;
     vector<tstring> resultsv;
-    uint rtmo = 3 * 60 * 1000;
+    uint rtmo = DefaultTimeout;
+    bool serial = false;		// no PIPELINING: a command per reply
     tstring sub;
     vector<tstring> tov;
     bool usebdat = true;
     bool utf8decl = false;
-    uint wtmo = 5 * 60 * 1000;
+    uint wtmo = DefaultTimeout;
 };
 
 /*
- * Waits for the slow replies to RCPT and the end of a message in a Dispatcher
- * instead of a thread; everything else is synchronous. The client must not be
- * used or destroyed until the callback runs
+ * Calls taking a callback wait for their replies in a Dispatcher instead of a
+ * thread; the sync overloads block. With PIPELINING, MAIL, RCPT and the
+ * message are buffered for enddata() to send and wait on. The client must not
+ * be used or destroyed until the callback runs
+ */
+/*
+ * from(), rcpt() and data() hold a transaction until an async rcpt() or
+ * enddata() sends it: in one batch after pipeline(), else a command per reply
  */
 class BLISTER AsyncSMTPClient: public SMTPClient {
 public:
-    using DispatchObjCB = DispatchObj::DispatchObjCB;
-
-    explicit AsyncSMTPClient(Dispatcher &d): waiter(d, *this) {}
+    explicit AsyncSMTPClient(Dispatcher &d): waiter(d, *this) {
+	asyncdata = true;
+    }
+    explicit AsyncSMTPClient(DispatchObj &parent): waiter(parent, *this) {
+	asyncdata = true;
+    }
+    // enables the resolving connect() and mx()
+    AsyncSMTPClient(Dispatcher &d, Resolver &r): AsyncSMTPClient(d) {
+	dns = make_unique<Resolver::Addr>(waiter, r);
+	mxdns = make_unique<Resolver::MX>(waiter, r);
+    }
+    AsyncSMTPClient(DispatchObj &parent, Resolver &r):
+	AsyncSMTPClient(parent) {
+	dns = make_unique<Resolver::Addr>(waiter, r);
+	mxdns = make_unique<Resolver::MX>(waiter, r);
+    }
+    ~AsyncSMTPClient() override {
+	dns.reset();
+	mxdns.reset();
+    }
 
     // result of the last async call; result() and rejected() have the replies
     bool ok(void) const { return okay; }
 
+    using SMTPClient::auth;
+    using SMTPClient::cmd;
+    using SMTPClient::connect;
+    using SMTPClient::ehlo;
     using SMTPClient::enddata;
+    using SMTPClient::helo;
+    using SMTPClient::lhlo;
+    using SMTPClient::quit;
     using SMTPClient::rcpt;
-    // false on immediate failure, else cb runs on co when the replies arrive
-    bool enddata(DispatchObjCB cb, DispatchObj &co);
-    // a list of addresses sends several RCPTs so needs PIPELINING
-    bool rcpt(const tchar *id, DispatchObjCB cb, DispatchObj &co,
-	const tchar *parms = nullptr);
+    using SMTPClient::rset;
+    using SMTPClient::vrfy;
+    using SMTPClient::xclient;
+    // false on immediate failure, else cb runs when the replies arrive
+    bool auth(const tchar *id, const tchar *passwd, DispatchCallback cb);
+    bool cmd(tstring_view c, DispatchCallback cb, const tchar *arg = nullptr,
+	int retcode = 250);
+    // each address of host in order until one sends a 220 greeting
+    bool connect(const tchar *host, DispatchCallback cb, ushort port = 25,
+	uint timeout = 30000);
+    // STARTTLS and a second EHLO follow when the TLS client enables it
+    bool ehlo(const tchar *domain, DispatchCallback cb);
+    bool enddata(DispatchCallback cb);
+    bool helo(const tchar *domain, DispatchCallback cb);
+    bool lhlo(const tchar *domain, DispatchCallback cb);
+    // RFC 5321 5.1: each exchanger by preference, then each of its addresses
+    bool mx(const tchar *domain, DispatchCallback cb, ushort port = 25,
+	uint timeout = 30000);
+    // failover over already looked up exchanger A-labels
+    bool mx(vector<string> exchangers, DispatchCallback cb, ushort port = 25,
+	uint timeout = 30000);
+    bool quit(DispatchCallback cb);
+    bool rcpt(const tchar *id, DispatchCallback cb, const tchar *parms =
+	nullptr);
+    bool rset(DispatchCallback cb);
+    // RFC 2920: VRFY ends a pipelined group so each waits for its reply
+    bool vrfy(const tchar *id, DispatchCallback cb, const tchar *parms =
+	nullptr);
+    bool xclient(const tchar *xclient_cmd, DispatchCallback cb);
+
+protected:
+    // ehlo() or lhlo() follows for the new extensions
+    bool starttls(DispatchCallback cb);
 
 private:
-    class Waiter: public DispatchIOSocket {
+    class Waiter: public DispatchClientSocket {
     public:
-	Waiter(Dispatcher &d, AsyncSMTPClient &c): DispatchIOSocket(d, c.sock),
-	    client(c) {}
+	Waiter(Dispatcher &d, AsyncSMTPClient &c):
+	    DispatchClientSocket(d, c.sock), client(c) {}
+	Waiter(DispatchObj &parent, AsyncSMTPClient &c):
+	    DispatchClientSocket(parent, c.sock), client(c) {}
 
 	DSP_DECLARE(Waiter, onread) {
 	    client.check(reason() == DispatchTimeout);
 	}
+	DSP_DECLARE(Waiter, resolved) { client.resolved(); }
+	DSP_DECLARE(Waiter, resolvedmx) { client.resolvedmx(); }
+	DSP_DECLARE(Waiter, onshake) { client.shake(); }
+
+    protected:
+	void onConnect(void) override { client.connected(); }
 
     private:
 	AsyncSMTPClient &client;
     };
 
-    void check(bool timedout);
-    bool wait(DispatchObjCB cb, DispatchObj &co, bool end);
+    enum class Phase {
+	Cmd, Ehlo, End, Greet, Helo, Lhlo, Login, Quit, Rcpt, Starttls, Tls,
+	Vrfy, Xclient
+    };
 
-    DispatchObj *caller = nullptr;
-    DispatchObjCB done = nullptr;
-    bool end = false, okay = false;
+    bool begin(vector<string> &&names, DispatchCallback cb, ushort port,
+	uint timeout);
+    void chain(tstring_view c, const tchar *arg, int retcode, Phase p);
+    void check(bool timedout);
+    void connected(void);
+    void finish(bool ok);
+    void greet(void);
+    void next(bool ok);
+    void nextaddr(void);
+    void nexthost(void);
+    void resolved(void);
+    void resolvedmx(void);
+    bool send(tstring_view c, const tchar *arg, int retcode, Phase p,
+	DispatchCallback cb);
+    void shake(void);
+    bool wait(DispatchCallback cb, Phase p);
+    // A-label for DNS and TLS identity; empty if invalid
+    static string ace(const tchar *name);
+
+    size_t addridx = 0;
+    DispatchCallback caller;
+    ushort cport = 25;
+    uint cto = 30000;
+    unique_ptr<Resolver::Addr> dns;
+    tstring helohost;
+    size_t hostidx = 0;
+    vector<string> hosts;
+    unique_ptr<Resolver::MX> mxdns;
+    bool okay = false;
+    Phase phase = Phase::Rcpt;
+    bool rehello = false;		// EHLO again after STARTTLS
+    tstring secret;			// AUTH LOGIN password for its 334
     Waiter waiter;
 };
 
-extern BLISTER void base64encode(const void *in, size_t len, char *&out,
-    size_t &outsz);
-extern BLISTER bool base64decode(const char *in, size_t sz, void *&out,
-    size_t &outsz);
-extern BLISTER void qpencode(const void *in, size_t len, char *&out,
-    size_t &outsz);
-extern BLISTER bool qpdecode(const char *in, size_t sz, void *&out,
-    size_t &outsz);
+extern BLISTER void base64encode(const void *in, size_t len, char *&out, size_t
+    &outsz);
+extern BLISTER bool base64decode(const char *in, size_t sz, void *&out, size_t
+    &outsz);
+extern BLISTER void qpencode(const void *in, size_t len, char *&out, size_t
+    &outsz);
+extern BLISTER bool qpdecode(const char *in, size_t sz, void *&out, size_t
+    &outsz);
 extern BLISTER void uuencode(const tchar *file, const void *in, size_t len,
     char *&out, size_t &outsz);
 extern BLISTER bool uudecode(const char *in, size_t sz, uint &perm,

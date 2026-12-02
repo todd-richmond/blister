@@ -20,6 +20,8 @@
 #include "stdapi.h"
 #include <array>
 #include <format>
+#include <fstream>
+#include <source_location>
 #include <signal.h>
 #include "Config.h"
 #include "Dispatch.h"
@@ -34,6 +36,7 @@ static constexpr ulong TIMEOUT = 60000;
 static atomic<ulong> bytes, msgs;
 static bool chunking = true, verify = false;
 static atomic_bool qflag;
+static ushort tlsport;			// unit test implicit TLS listener
 
 // the first 4 bytes of a command verb in lower case
 static constexpr uint32_t verb(const char (&s)[5]) {
@@ -98,9 +101,16 @@ public:
 	buf(make_unique_for_overwrite<char[]>(BUFSZ)) {}
 
     void start(void) override {
+	Sockaddr sa;
+
 	nodelay(true);
 	out = "220 sink ESMTP\r\n";
-	flush();
+	if (!tlsport || !sockname(sa) || sa.port() != tlsport)
+	    flush();
+	else if (tlsctx.layer(*this))
+	    shake();
+	else
+	    erase();
     }
     static const tchar *section(void) { return T("smtpsink"); }
 
@@ -256,7 +266,8 @@ void SMTPSinkSocket::command(const char *p, uint len) {
 	out += "454 4.7.0 TLS not available\r\n";
 	break;
     case verb("vrfy"):
-	out += "252 2.1.5 Cannot VRFY user\r\n";
+	out += line.contains("bad") ? "550 5.1.1 No such user\r\n" :
+	    "252 2.1.5 Cannot VRFY user\r\n";
 	break;
     default:
 	out += "500 5.5.2 Command unrecognized\r\n";
@@ -445,7 +456,7 @@ void SMTPSinkSocket::shake(void) {
 	    DispatchTimeout ? tstring(T("timeout")) : errstr()));
 	erase();
     } else if (ret > 0) {
-	readable(input, TIMEOUT);
+	flush();			// an implicit TLS greeting
     }
 }
 
@@ -460,6 +471,252 @@ void SMTPSinkSocket::output(void) {
 // only async-signal-safe work here so main notices qflag and stops
 static void signal_handler(int) { qflag = true; }
 
+static int fails;
+
+static void check(bool ok,
+    source_location loc = source_location::current()) {
+    if (!ok) {
+	++fails;
+	tcerr << T("smtpsink:") << loc.line() << T(": check failed") << endl;
+    }
+}
+
+class Waiter: public DispatchObj {
+public:
+    explicit Waiter(Dispatcher &d): DispatchObj(d), cv(mtx) {}
+
+    bool wait(void) {
+	const Locker lkr(mtx);
+
+	while (!got)
+	    if (!cv.wait(5000))
+		return false;
+	got = false;
+	return true;
+    }
+
+    DSP_DECLARE(Waiter, done) {
+	const Locker lkr(mtx);
+
+	got = true;
+	cv.broadcast();
+    }
+
+private:
+    Condvar cv;
+    bool got = false;
+    Lock mtx;
+};
+
+// one session for either client; verify adds the unstuffed message length and
+// hash to each final reply
+template<class C>
+static void protocol(C &c, Waiter &w, const Sockaddr (&addrs)[2], bool tls) {
+    static constexpr bool async = derived_from<C, AsyncSMTPClient>;
+    static constexpr char body[] = "Subject: t\r\n\r\n.dot\r\nhi\r\n";
+    const tstring sum(format(T(" len={} hash={:016x}"), sizeof (body) - 1,
+	rapid_hash(body, sizeof (body) - 1)));
+    const auto open = [&](const Sockaddr &sa, bool implicit) {
+	c.tls(implicit);
+	if constexpr (async)
+	    return c.connect(T("local.test"), { w, Waiter::done }, sa.port(),
+		5000) &&
+		w.wait() && c.ok();
+	else
+	    return c.connect(sa, 5000);
+    };
+    const auto end = [&](const tchar *via) {
+	bool ok;
+
+	if constexpr (async)
+	    ok = c.enddata({ w, Waiter::done }) && w.wait() && c.ok();
+	else
+	    ok = c.enddata();
+	return ok && tstring_view(c.message()).contains(via) &&
+	    tstring_view(c.message()).ends_with(sum);
+    };
+    const auto add = [&](const tchar *id) {
+	if constexpr (async)
+	    return c.rcpt(id, { w, Waiter::done }) && w.wait() && c.ok();
+	else
+	    return c.rcpt(id);
+    };
+    const auto msg = [&] { return c.data(body, sizeof (body) - 1); };
+    const auto txn = [&](initializer_list<const tchar *> to) {
+	bool ok = c.pipeline() && c.from(T("a@x.test"));
+
+	for (const tchar *id : to)
+	    ok = ok && c.rcpt(id);
+	return ok && msg();
+    };
+    const auto sent = [&](bool ok) {
+	if constexpr (async)
+	    return ok && w.wait() && c.ok();
+	else
+	    return ok;
+    };
+    const auto auth = [&] {
+	if constexpr (async)
+	    return sent(c.auth(T("u"), T("p"), { w, Waiter::done }));
+	else
+	    return c.auth(T("u"), T("p"));
+    };
+    const auto ehlo = [&] {
+	if constexpr (async)
+	    return sent(c.ehlo(nullptr, { w, Waiter::done }));
+	else
+	    return c.ehlo();
+    };
+    const auto lhlo = [&] {
+	if constexpr (async)
+	    return sent(c.lhlo(nullptr, { w, Waiter::done }));
+	else
+	    return c.lhlo();
+    };
+    const auto quit = [&] {
+	if constexpr (async)
+	    return sent(c.quit({ w, Waiter::done }));
+	else
+	    return c.quit();
+    };
+    const auto rset = [&] {
+	if constexpr (async)
+	    return sent(c.rset({ w, Waiter::done }));
+	else
+	    return c.rset();
+    };
+    const auto vrfy = [&](const tchar *id) {
+	if constexpr (async)
+	    return c.vrfy(id, { w, Waiter::done }) && w.wait() && c.ok();
+	else
+	    return c.vrfy(id);
+    };
+
+    if constexpr (async) {
+	check(!c.connect(T("b\xc3"), { w, Waiter::done }));
+	check(!c.connect(T("nx.test"), { w, Waiter::done }, addrs[0].port(),
+	    5000) || (w.wait() && !c.ok()));
+	check(!c.mx(vector<string>(), { w, Waiter::done }));
+	check(c.mx(vector<string>{"nx.test", "local.test"}, { w, Waiter::done },
+	    addrs[0].port(),
+	    5000) && w.wait() && c.ok() && c.code() == 220 && quit());
+    }
+    check(open(addrs[0], false) && c.code() == 220 && !c.secure());
+    check(ehlo() && c.exts_find(T("CHUNKING")) && auth());
+    if constexpr (async) {
+	check(sent(c.cmd(T("NOOP"), { w, Waiter::done })) && c.code() == 250);
+	check(sent(c.xclient(T("NAME=x"), { w, Waiter::done })));
+	check(!c.cmd(T("NOOP\r\n"), { w, Waiter::done }));
+	check(c.pipeline() && c.from(T("a@x.test")) && c.rcpt(T("b@x.test")) &&
+	    !c.from(T("a@x.test")) && rset());
+	check(sent(c.helo(nullptr, { w, Waiter::done })) &&
+	    !c.exts_find(T("CHUNKING")) && ehlo());
+    }
+    check(vrfy(T("b@x.test")) && !vrfy(T("b@x.test, bad@x.test")) &&
+	c.code() == 550 && (!async || c.results().size() == 2));
+    check(txn({ T("b@x.test"), T("bad@x.test") }) && c.results().empty());
+    check(end(T("via=BDAT1")) && c.rejected().size() == 1);
+    // only the async client holds a pipelined DATA message for its 354
+    c.chunking(false);
+    check(txn({ T("b@x.test") }) && c.results().empty() == async);
+    check(end(T("via=DATA")));
+    check(c.pipeline() && c.from(T("a@x.test")) && c.rcpt(T("bad@x.test")));
+    check(!(msg() && end(T(""))) && c.code() == 554 && rset());
+    check(c.from(T("a@x.test")) && add(T("b@x.test")) && !add(T("bad@x.test")) &&
+	msg() && end(T("via=DATA")));
+    // without pipeline() the async client sends a command per reply
+    check(c.from(T("a@x.test")) && !add(T("bad@x.test")) && rset());
+    check(c.from(T("a@x.test")) && c.rcpt(T("b@x.test")) &&
+	c.rcpt(T("bad@x.test")) == async &&
+	c.data(tstring(body, body + sizeof (body) - 1)) && end(T("via=DATA")) &&
+	c.rejected().size() == 1 && (!async || c.results().size() == 5));
+    // LMTP: a reply per accepted recipient to DATA and to BDAT LAST
+    check(lhlo());
+    check(txn({ T("b@x.test"), T("c@x.test") }) && end(T("via=DATA")) &&
+	c.results().size() == 6);
+    c.chunking(true);
+    check(txn({ T("b@x.test"), T("bad@x.test"), T("c@x.test") }) &&
+	end(T("via=BDAT1")) && c.results().size() == 6 &&
+	c.rejected().size() == 1);
+    if (tls) {
+	c.starttls(true);
+	check(ehlo() && c.secure() && txn({ T("b@x.test") }) &&
+	    end(T("via=BDAT1")));
+	c.starttls(false);
+    }
+    if constexpr (async) {
+	if (tls) {
+	    check(quit() && open(addrs[0], false) &&
+		sent(c.starttls({ w, Waiter::done })) && c.secure() &&
+		c.extensions().empty() && ehlo() && txn({ T("b@x.test") }) &&
+		end(T("via=BDAT1")));
+	}
+    }
+    check(quit());
+    if (tls) {
+	check(open(addrs[1], true) && c.secure() && c.code() == 220 &&
+	    ehlo() && quit());
+    }
+}
+
+static int unit(Dispatcher &dspr, Config &cfg, bool sync) {
+    const tstring hosts(T("smtpsink.hosts"));
+    const tchar *sect = SMTPSinkSocket::section();
+    Sockaddr addrs[2];
+    TLSContext cctx(false);
+    Resolver res;
+    tstring err;
+    bool tls;
+
+    verify = true;
+    ofstream(hosts.c_str()) << "127.0.0.1 local.test\n";
+    cfg.set(T("hosts"), hosts.c_str(), T("dns.resolver.test"));
+    cfg.set(T("nameservers"), T("127.0.0.1:9"), T("dns.resolver.test"));
+    cfg.set(T("tls.enable"), true, sect);
+    cfg.set(T("tls.verify"), false, sect);
+    cfg.set(T("tls.sshkey"), false, sect);
+    tls = tlsctx.init(cfg, sect, err) && cctx.init(cfg, sect, err);
+    if (!dspr.start(4)) {
+	tcerr << T("smtpsink: unable to start") << endl;
+	return 1;
+    }
+    for (auto &a : addrs) {
+	WARN_PUSH_DISABLE(26403)
+	auto *ls = new SimpleDispatchListenSocket<Dispatcher,
+	    SMTPSinkSocket>(dspr);
+	WARN_POP()
+
+	if (!ls->listen(Sockaddr(T("127.0.0.1"), (ushort)0, Sockaddr::TCP)) ||
+	    !ls->sockname(a)) {
+	    tcerr << T("smtpsink: unable to listen") << endl;
+	    delete ls;
+	    dspr.stop();
+	    return 1;
+	}
+    }
+    tlsport = addrs[1].port();
+    res.init(dspr, T("test"));
+    res.refresh();
+    {
+	Waiter w(dspr);
+
+	if (sync) {
+	    SMTPTLSClient c(cctx);
+
+	    protocol(c, w, addrs, tls);
+	} else {
+	    AsyncSMTPTLSClient c(dspr, res, cctx);
+
+	    protocol(c, w, addrs, tls);
+	}
+    }
+    dspr.stop();
+    (void)tunlink(hosts.c_str());
+    if (!fails)
+	tcout << T("smtpsink: ok") << endl;
+    return fails != 0;
+}
+
 int tmain(int argc, const tchar * const argv[]) {
     Config cfg;
     Dispatcher dspr(cfg);
@@ -468,12 +725,15 @@ int tmain(int argc, const tchar * const argv[]) {
     ulong lastbytes = 0, lastmsgs = 0, stattime = 0;
     SimpleDispatchListenSocket<Dispatcher, SMTPSinkSocket> *lsock;
     uint port = 2525, threads = 32;
+    bool sync = false, uflag = false;
 #ifndef _WIN32
     struct sigaction sig {};
 #endif
 
     for (int i = 1; i < argc; ++i) {
-	if (!tstricmp(argv[i], T("-d"))) {
+	if (!tstricmp(argv[i], T("-b"))) {
+	    sync = true;
+	} else if (!tstricmp(argv[i], T("-d"))) {
 	    chunking = false;
 	} else if (!tstricmp(argv[i], T("-p")) && i + 1 < argc) {
 	    port = atoi<uint>(argv[++i]);
@@ -481,15 +741,20 @@ int tmain(int argc, const tchar * const argv[]) {
 	    stattime = atoi<ulong>(argv[++i]) * 1000;
 	} else if (!tstricmp(argv[i], T("-t")) && i + 1 < argc) {
 	    threads = atoi<uint>(argv[++i]);
+	} else if (!tstricmp(argv[i], T("-u"))) {
+	    uflag = true;
 	} else if (!tstricmp(argv[i], T("-v"))) {
 	    verify = true;
 	} else {
-	    tcerr << T("usage: smtpsink [-d] [-p port] [-s stattime] ")
-		T("[-t threads] [-v]") << endl;
+	    tcerr << T("usage: smtpsink [-b] [-d] [-p port] [-s stattime] ")
+		T("[-t threads] [-u] [-v]") << endl;
 	    return 1;
 	}
     }
+    if (uflag)
+	return unit(dspr, cfg, sync);
     cfg.set(T("tls.enable"), true, SMTPSinkSocket::section());
+    cfg.set(T("tls.sshkey"), false, SMTPSinkSocket::section());
     if (!tlsctx.init(cfg, SMTPSinkSocket::section(), err))
 	tcerr << T("smtpsink: STARTTLS disabled: ") << err << endl;
     signal(SIGINT, signal_handler);

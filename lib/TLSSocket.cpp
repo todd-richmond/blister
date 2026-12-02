@@ -167,8 +167,10 @@ static PCCERT_CONTEXT loadcert(const tstring &path, const tstring &pass,
     if (readfile(path, data)) {
 	CRYPT_DATA_BLOB blob = { (DWORD)data.size(), (BYTE *)data.data() };
 
-	if (!PFXIsPFXBlob(&blob))
+	if (!PFXIsPFXBlob(&blob)) {
+	    SetLastError(ERROR_INVALID_DATA);	// PFXIsPFXBlob sets none
 	    return nullptr;
+	}
 	// SChannel can't use non-persisted keys: ~SChannelCreds deletes it
 	if ((store = PFXImportCertStore(&blob, tstringtowchar(pass),
 	    CRYPT_USER_KEYSET | PKCS12_ALWAYS_CNG_KSP)) != nullptr)
@@ -944,8 +946,8 @@ static EVP_PKEY *readkey(const char *path) {
 }
 
 // PEM ~/.ssh keys, else ephemeral: OpenSSL can't parse OPENSSH format keys
-static EVP_PKEY *defaultkey(tstring &src) {
-    const char *home = getenv("HOME");
+static EVP_PKEY *defaultkey(tstring &src, bool ssh) {
+    const char *home = ssh ? getenv("HOME") : nullptr;
 
     if (home) {
 	for (const char *name : { "id_ed25519", "id_ecdsa", "id_rsa" }) {
@@ -1017,6 +1019,7 @@ public:
     tstring errstr(void) const override { return tlserr; }
     long handshake(const Socket &s) override;
     ssize_t read(const Socket &s, void *buf, ulong len) override;
+    static bool setfd(SSL *ssl, int fd);
     void shutdown(void) override;
     uint state(void) const override {
 	return (flags & ~Partial) | (!(flags & Partial) && SSL_has_pending(ssl)
@@ -1039,6 +1042,9 @@ private:
     static long onread(BIO *b, int op, const char *, size_t len, int, long,
 	int ret, size_t *done);
     long send(const Socket &s, const void *buf, ulong len);
+    static long sockctrl(BIO *b, int cmd, long, void *);
+    static int sockread(BIO *b, char *buf, size_t len, size_t *done);
+    static int sockwrite(BIO *b, const char *buf, size_t len, size_t *done);
 
     uint flags = 0;
     bool ktlsrx = false;
@@ -1124,11 +1130,71 @@ long TLSLayer::send(const Socket &s, const void *buf, ulong len) {
     return fail(s, 0, Op::Write);
 }
 
+// OpenSSL's socket BIO can raise SIGPIPE, but KTLS requires it
+bool TLSLayer::setfd(SSL *ssl, int fd) {
+    static BIO_METHOD *const meth = [] {
+	BIO_METHOD *m = BIO_meth_new(BIO_get_new_index() |
+	    BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR, "blister socket");
+
+	if (m) {
+	    BIO_meth_set_ctrl(m, sockctrl);
+	    BIO_meth_set_read_ex(m, sockread);
+	    BIO_meth_set_write_ex(m, sockwrite);
+	}
+	return m;
+    }();
+    BIO *b;
+
+    if (SSL_get_options(ssl) & SSL_OP_ENABLE_KTLS)
+	return SSL_set_fd(ssl, fd);
+    if (!meth || (b = BIO_new(meth)) == nullptr)
+	return false;
+    BIO_set_data(b, (void *)(intptr_t)fd);
+    BIO_set_init(b, 1);
+    SSL_set_bio(ssl, b, b);
+    return true;
+}
+
 // one-way close_notify: don't wait for the peer's
 void TLSLayer::shutdown(void) {
     if (SSL_is_init_finished(ssl))
 	(void)SSL_shutdown(ssl);
     ERR_clear_error();
+}
+
+// EOF lets SSL_OP_IGNORE_UNEXPECTED_EOF work and a failed flush fails writes
+long TLSLayer::sockctrl(BIO *b, int cmd, long, void *) {
+    return cmd == BIO_CTRL_EOF ? BIO_test_flags(b, BIO_FLAGS_IN_EOF) != 0 :
+	cmd == BIO_CTRL_FLUSH;
+}
+
+int TLSLayer::sockread(BIO *b, char *buf, size_t len, size_t *done) {
+    const ssize_t n = ::recv((int)(intptr_t)BIO_get_data(b), buf, len, 0);
+
+    BIO_clear_retry_flags(b);
+    if (n > 0) {
+	*done = (size_t)n;
+	return 1;
+    }
+    if (!n)
+	BIO_set_flags(b, BIO_FLAGS_IN_EOF);
+    else if (BIO_sock_should_retry(-1))
+	BIO_set_retry_read(b);
+    return 0;
+}
+
+int TLSLayer::sockwrite(BIO *b, const char *buf, size_t len, size_t *done) {
+    const ssize_t n = ::send((int)(intptr_t)BIO_get_data(b), buf, len,
+	MSG_NOSIGNAL);
+
+    BIO_clear_retry_flags(b);
+    if (n >= 0) {
+	*done = (size_t)n;
+	return 1;
+    }
+    if (BIO_sock_should_retry(-1))
+	BIO_set_retry_write(b);
+    return 0;
 }
 
 /*
@@ -1341,12 +1407,13 @@ static SSL_CTX *newctx(const Config &cfg, const tchar *sect, bool server,
 	    return ctx.release();
     }
     const string &kpath = keyfile.empty() ? certfile : keyfile;
-    key_ptr key(kpath.empty() ? defaultkey(keysrc) : readkey(kpath.c_str()));
+    key_ptr key(kpath.empty() ? defaultkey(keysrc, cfg.get(T("tls.sshkey"),
+	true, sect)) : readkey(kpath.c_str()));
 
     if (!key || SSL_CTX_use_PrivateKey(ctx.get(), key.get()) != 1)
 	return fail(T("cannot load tls.keyfile"));
     if (!kpath.empty())
-	keysrc = achartotstring(certfile.empty() ? keyfile : certfile);
+	keysrc = achartotstring(kpath);
     if (!certfile.empty()) {
 	if (SSL_CTX_use_certificate_chain_file(ctx.get(),
 	    certfile.c_str()) != 1)
@@ -1411,14 +1478,14 @@ TLSContext::Info TLSContext::info(const Socket &s) {
     }
     if (g)
 	i.group = achartotstring(g);
-    if (vr != X509_V_OK) {
+    // SSL_VERIFY_NONE still records a verify result
+    if (!(SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER)) {
+	i.verify = T("NOT");
+    } else if (vr != X509_V_OK) {
 	i.verify = T("FAIL");
 	i.verifyerr = achartotstring(X509_verify_cert_error_string(vr));
-    } else if (cert) {
-	i.verify = T("OK");
     } else {
-	i.verify = SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER ? T("NO") :
-	    T("NOT");
+	i.verify = cert ? T("OK") : T("NO");
     }
     if (cert) {
 	const X509_NAME *subj = X509_get_subject_name(cert);
@@ -1457,7 +1524,7 @@ bool TLSContext::layer(Socket &s, const tchar *host) const {
     if (SSL_CTX *c = ctx.load(memory_order_relaxed); c)
 	ssl = SSL_new(c);
     lock.unlock_shared();
-    if (!ssl || !SSL_set_fd(ssl, (int)s.fd()))
+    if (!ssl || !TLSLayer::setfd(ssl, (int)s.fd()))
 	return fail();
     if (!key.empty())
 	SessionCache::resume(ssl, key);
@@ -1469,13 +1536,11 @@ bool TLSContext::layer(Socket &s, const tchar *host) const {
 
 	SSL_set_connect_state(ssl);
 	if (*host) {
-	    string h(tchartoachar(host));
-
-	    SSL_set_tlsext_host_name(ssl, h.c_str());
+	    SSL_set_tlsext_host_name(ssl, tchartoachar(host));
 	    // no "f*.example.com" or CN fallback for certs without a SAN
 	    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
 		X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
-	    if (verify && !SSL_set1_host(ssl, h.c_str()))
+	    if (verify && !SSL_set1_host(ssl, tchartoachar(host)))
 		return fail();
 	} else if (verify && (key.empty() || !X509_VERIFY_PARAM_set1_ip_asc(
 	    SSL_get0_param(ssl), tstringtoachar(sa.ip())))) {

@@ -28,6 +28,7 @@
 #include "LRUCache.h"
 #include "ResourcePool.h"
 #include "Streams.h"
+#include "Thread.h"
 
 // insert and look up through distinct but equal keys so neither a pointer
 // compare nor an address hash can pass
@@ -62,6 +63,14 @@ struct GatedResource {
 };
 
 struct TestResource {};
+
+template<class F>
+static bool spawn(Thread &t, F &f) {
+    return t.start([](void *p) {
+	(*static_cast<F *>(p))();
+	return 0;
+    }, &f);
+}
 
 template<typename P>
 concept CachePutData = requires(LRUCache<TestCacheEntry> &cache,
@@ -462,16 +471,18 @@ WARN_POP()
 	LRUCache<GatedCacheEntry> cache(64, 0);
 	GatedCacheEntry entry(key, sizeof (key) - 1);
 	::byte *data = new ::byte[1] {};
+	auto put = [&cache, &entry, data] { cache.put(entry, data, 1); };
+	Thread inserter;
 
 	GatedCacheEntry::hold.store(true);
 	GatedCacheEntry::started.store(false);
 	GatedCacheEntry::block.store(true);
-	jthread inserter([&cache, &entry, data] { cache.put(entry, data, 1); });
+	(void)spawn(inserter, put);
 	while (!GatedCacheEntry::started.load())
 	    this_thread::yield();
 	cache.resize(64, 60000);
 	GatedCacheEntry::hold.store(false);
-	inserter.join();
+	(void)inserter.wait();
 	tests++;
 	if (!cache.get(key, sizeof (key) - 1))
 	    fail(T("FAIL: LRU cache concurrent expiration change"));
@@ -481,25 +492,28 @@ WARN_POP()
 	ResourcePool<GatedResource> pool(1);
 	const GatedResource *resource;
 	atomic limited = false;
+	auto create = [&pool, &resource] { resource = pool.get(); };
+	auto limit = [&pool, &limited] {
+	    pool.limit(0);
+	    limited.store(true);
+	};
+	Thread creator, limiter;
 
 	GatedResource::started.store(false);
 	GatedResource::hold.store(true);
-	jthread creator([&pool, &resource] { resource = pool.get(); });
+	(void)spawn(creator, create);
 	while (!GatedResource::started.load())
 	    this_thread::yield();
-	jthread limiter([&pool, &limited] {
-	    pool.limit(0);
-	    limited.store(true);
-	});
+	(void)spawn(limiter, limit);
 	this_thread::sleep_for(chrono::milliseconds(20));
 	bool waited = !limited.load();
 
 	GatedResource::hold.store(false);
-	creator.join();
+	(void)creator.wait();
 	this_thread::sleep_for(chrono::milliseconds(20));
 	waited = waited && !limited.load();
 	pool.release(resource);
-	limiter.join();
+	(void)limiter.wait();
 	tests++;
 	if (!waited || pool.size())
 	    fail(T("FAIL: ResourcePool pending creation shrink"));
@@ -511,22 +525,25 @@ WARN_POP()
 	const TestResource *acquired = nullptr;
 	atomic limited = false;
 	atomic got = false;
-
-	jthread limiter([&pool, &limited] {
+	auto limit = [&pool, &limited] {
 	    pool.limit(1);
 	    limited.store(true);
-	});
-	this_thread::sleep_for(chrono::milliseconds(20));
-	jthread getter([&pool, &acquired, &got] {
+	};
+	auto get = [&pool, &acquired, &got] {
 	    acquired = pool.get();
 	    got.store(true);
-	});
+	};
+	Thread getter, limiter;
+
+	(void)spawn(limiter, limit);
+	this_thread::sleep_for(chrono::milliseconds(20));
+	(void)spawn(getter, get);
 	this_thread::sleep_for(chrono::milliseconds(20));
 	bool blocked = !limited.load() && !got.load();
 
 	pool.release(second);
-	limiter.join();
-	getter.join();
+	(void)limiter.wait();
+	(void)getter.wait();
 	pool.release(first);
 	pool.release(acquired);
 	tests++;

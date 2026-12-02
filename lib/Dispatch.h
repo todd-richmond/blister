@@ -325,6 +325,24 @@ private:
     friend class Dispatcher;
 };
 
+// a caller to continue once async work completes
+class DispatchCallback {
+public:
+    DispatchCallback() = default;
+    DispatchCallback(DispatchObj &o, DispatchObj::DispatchObjCB c): obj(&o),
+	cb(c) {}
+
+    DispatchObj *object(void) const { return obj; }
+    __forceinline void ready(void) const { obj->ready(cb); }
+
+    // runs now rather than through the dispatcher
+    __forceinline void operator ()(void) const { cb(obj); }
+
+private:
+    DispatchObj *obj = nullptr;
+    DispatchObj::DispatchObjCB cb = nullptr;
+};
+
 // handle objects with timeouts
 class BLISTER DispatchTimer: public DispatchObj {
 public:

@@ -409,6 +409,7 @@ int tmain(int argc, const tchar * const argv[]) {
 	// test servers use self-signed certs
 	config.set(T("tls.enable"), true, T("echo"));
 	config.set(T("tls.verify"), false, T("echo"));
+	config.set(T("tls.sshkey"), false, T("echo"));
 	if (!TLSContext::client().init(config, T("echo"), err) || (server &&
 	    !tlsserver.init(config, T("echo"), err))) {
 	    tcerr << T("echotest: ") << err << endl;

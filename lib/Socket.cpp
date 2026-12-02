@@ -37,6 +37,10 @@ Sockaddr::SockInit Sockaddr::init;
 
 #endif
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0	// Windows has no SIGPIPE; others use SO_NOSIGPIPE
+#endif
+
 const void *Sockaddr::address(void) const {
     switch (family()) {
     case AF_INET: return &addr.sa4.sin_addr;
@@ -1051,7 +1055,7 @@ ssize_t Socket::sendmsg(const msghdr &msgh, int flags) const {
     do {
 	if (!iotimeo(true))
 	    return -1;
-	if (check(out = ::sendmsg(sbuf->sock, &msgh, flags)))
+	if (check(out = ::sendmsg(sbuf->sock, &msgh, flags | MSG_NOSIGNAL)))
 	    break;
     } while (interrupted());
     return wrret(out);
@@ -1078,7 +1082,7 @@ int Socket::write(const void *buf, uint sz) const {
 	if (!iotimeo(true))
 	    return -1;
 	if (check(out = (int)send(sbuf->sock, (const char *)buf,
-	    (SOCK_SIZE_T)sz, 0)))
+	    (SOCK_SIZE_T)sz, MSG_NOSIGNAL)))
 	    break;
     } while (interrupted());
     return (int)wrret(out);
@@ -1091,33 +1095,30 @@ int Socket::write(const void *buf, uint sz, const Sockaddr &sa) const {
 	if (!iotimeo(true))
 	    return -1;
 	if (check(out = (int)sendto(sbuf->sock, (const char *)buf,
-	    (SOCK_SIZE_T)sz, 0, static_cast<const sockaddr *>(sa), sa.size())))
+	    (SOCK_SIZE_T)sz, MSG_NOSIGNAL, static_cast<const sockaddr *>(sa),
+	    sa.size())))
 	    break;
     } while (interrupted());
     return (int)wrret(out);
 }
 
 ssize_t Socket::writev(const iovec *iov, int count) const {
-    ssize_t out;
-
-    if (UNLIKELY(sbuf->layer))
-	return layerwrite(iov, count);
 #ifdef _WIN32
     DWORD n;
 
+    if (UNLIKELY(sbuf->layer))
+	return layerwrite(iov, count);
     if (!iotimeo(true))
 	return -1;
-    out = check(WSASend(sbuf->sock, (iovec *)iov, (DWORD)count, // NOSONAR
-	&n, 0, NULL, NULL)) ? (ssize_t)n : -1;
+    return wrret(check(WSASend(sbuf->sock, (iovec *)iov, // NOSONAR
+	(DWORD)count, &n, 0, NULL, NULL)) ? (ssize_t)n : -1);
 #else
-    do {
-	if (!iotimeo(true))
-	    return -1;
-	if (check(out = ::writev(sbuf->sock, iov, count)))
-	    break;
-    } while (interrupted());
+    msghdr msgh {};
+
+    msgh.msg_iov = (iovec *)iov;			// NOSONAR
+    msgh.msg_iovlen = static_cast<decltype(msgh.msg_iovlen)>(count);
+    return sendmsg(msgh, 0);	// writev() can't pass MSG_NOSIGNAL
 #endif
-    return wrret(out);
 }
 
 ssize_t Socket::writev(const iovec *iov, int count, const Sockaddr &sa)

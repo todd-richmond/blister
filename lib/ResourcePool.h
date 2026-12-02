@@ -293,17 +293,16 @@ public:
 		pool.wake(prefer ? pool.find(prefer) : pool.pool.end());
 	}
 
-	void get(DispatchObjCB cb, DispatchObj &co, C *&retp) {
-	    begin(cb, co, retp, nullptr);
+	void get(DispatchCallback cb, C *&retp) {
+	    begin(cb, retp, nullptr);
 	}
-	void getsticky(DispatchObjCB cb, DispatchObj &co, C *&retp) {
-	    begin(cb, co, retp, retp);
+	void getsticky(DispatchCallback cb, C *&retp) {
+	    begin(cb, retp, retp);
 	}
 
     private:
-	void begin(DispatchObjCB cb, DispatchObj &co, C *&retp, const C *pref) {
-	    caller = &co;
-	    callercb = cb;
+	void begin(DispatchCallback cb, C *&retp, const C *pref) {
+	    caller = cb;
 	    ret = &retp;
 	    prefer = pref;
 	    pool.lk.lock();
@@ -326,11 +325,10 @@ public:
 		return;
 	    }
 	    pool.lk.unlock();
-	    caller->ready(callercb);
+	    caller.ready();
 	}
 
-	DispatchObj *caller = nullptr;
-	DispatchObjCB callercb = nullptr;
+	DispatchCallback caller;
 	AsyncResourcePool &pool;
 	const C *prefer = nullptr;
 	bool queued = false;

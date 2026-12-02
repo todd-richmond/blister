@@ -1317,6 +1317,14 @@ bool SMTPClient::sendcmd(tstring_view s1, const tchar *s2, int retcode, bool
 	// a command abandons a message buffered for BDAT
 	buffer(false);
 	bstrm.str({});
+    } else if (strm == &bstrm && (datasent || !pipelined)) {
+	// unsent held commands drop; the server waits for a message after DATA
+	const bool drop = serial && !datasent && (expectv.empty() || !released);
+
+	unhold();
+	if (!drop)
+	    return disconnect();
+	dropexpect();
     }
     if (s1.data()) {
 #ifdef UNICODE
@@ -1352,7 +1360,8 @@ bool SMTPClient::sendcmd(tstring_view s1, const tchar *s2, int retcode, bool
 	if (!strm->good())
 	    return disconnect();
 	if (pipelined && retcode != CMD_NOREPLY)
-	    expectv.push_back({ {}, retcode, false });
+	    expectv.push_back({ {}, retcode, false, strm == &bstrm ?
+		bstrm.view().size() : 0 });
 	return true;
     }
     // replies to earlier pipelined commands arrive first
@@ -1433,6 +1442,8 @@ int SMTPClient::bufreplies(void) {
 	const size_t nl = in.substr(0, MAX_REPLY_LINE).find('\n');
 	int r;
 
+	if (held())
+	    return 1;			// release() sends the next held bytes
 	if (nl == in.npos) {
 	    if (in.size() < MAX_REPLY_LINE)
 		return 0;
@@ -1458,20 +1469,33 @@ int SMTPClient::bufreplies(void) {
 
 // match the reply in sts to the next expected one
 void SMTPClient::tally(void) {
-    Expect &e = expectv[gotn++];
-    const bool rcpt = !e.rcpt.empty() && !e.delivery;
+    Expect *e = &expectv[gotn];
+    bool rcpt;
 
+    // LMTP: the end of a message has a reply per recipient accepted by now
+    if (e->delivery && e->rcpt.empty()) {
+	refused = rejectedv.size();
+	if (!acceptedv.empty()) {
+	    expectv.pop_back();
+	    for (const auto &r : acceptedv)
+		expectv.push_back({ r, 250, true, 0 });
+	    e = &expectv[gotn];
+	}
+    }
+    ++gotn;
+    rcpt = !e->rcpt.empty() && !e->delivery;
     resultsv.push_back(sts);
-    // RCPT 251: not local, will forward
-    if (code() == e.code || (rcpt && code() == 251)) {
+    // RCPT 251: not local, will forward; VRFY (252) takes any 2yz
+    if (code() == e->code || (rcpt && code() == 251) || (e->code == 252 &&
+	code() / 100 == 2)) {
 	if (rcpt)
-	    acceptedv.push_back(std::move(e.rcpt));
+	    acceptedv.push_back(std::move(e->rcpt));
 	return;
     }
-    dlogd(Log::mod(T("smtp")), Log::kv(T("expected"), e.code),
-	Log::kv(T("rcpt"), e.rcpt), Log::kv(T("reply"), sts));
-    if (!e.rcpt.empty())
-	rejectedv.emplace_back(std::move(e.rcpt), sts);
+    dlogd(Log::mod(T("smtp")), Log::kv(T("expected"), e->code),
+	Log::kv(T("rcpt"), e->rcpt), Log::kv(T("reply"), sts));
+    if (!e->rcpt.empty())
+	rejectedv.emplace_back(std::move(e->rcpt), sts);
     else if (badsts.empty())
 	badsts = sts;
 }
@@ -1487,7 +1511,14 @@ bool SMTPClient::settled(void) {
 }
 
 bool SMTPClient::replies() {
+    int r;
+
     while (gotn < expectv.size()) {
+	if (held() && (r = release()) <= 0) {
+	    if (r < 0)
+		sock.close();
+	    return false;
+	}
 	if (!reply()) {
 	    dropexpect();
 	    return false;
@@ -1495,6 +1526,37 @@ bool SMTPClient::replies() {
 	tally();
     }
     return settled();
+}
+
+int SMTPClient::release(void) {
+    const bool data = gotn && expectv[gotn - 1].code == 354;
+    const bool go = code() == 354;
+
+    if (!data || (go && badsts.empty() && !acceptedv.empty())) {
+	const size_t end = expectv[gotn].end;
+
+	sstrm.write(bstrm.view().data() + released, (streamsize)(end -
+	    released));
+	released = end;
+	if (sstrm.flush())
+	    return 1;
+	sts = T("000 socket disconnect");
+	dropexpect();
+	return -1;
+    }
+    unhold();
+    if (!badsts.empty())
+	sts = std::move(badsts);
+    else
+	sts = rejectedv.empty() ? T("554 5.5.1 No valid recipients") :
+	    rejectedv.front().second;
+    dropexpect();
+    if (!go)
+	return 0;
+    // only a disconnect aborts a DATA accepted for a failed transaction
+    dlogd(Log::mod(T("smtp")), Log::kv(T("action"), T("abort")),
+	Log::status(sts));
+    return -1;
 }
 
 bool SMTPClient::connect(const Sockaddr &addr, uint to) {
@@ -1517,6 +1579,25 @@ bool SMTPClient::connect(const Sockaddr &addr, uint to) {
 	sock.close();
 	return false;
     }
+    reset();
+    if (!onconnect() || (sock.layer() && sock.handshake() <= 0)) {
+	sts = T("000 socket handshake failed: ") + sock.errstr();
+	sock.close();
+	return false;
+    }
+    return sendcmd({}, nullptr, 220, false);
+}
+
+void SMTPClient::unhold(void) {
+    bstrm.str({});
+    released = 0;
+    if (exchange(serial, false))
+	pipelined = false;
+    if (strm == &bstrm && !chunked)
+	strm = &sstrm;
+}
+
+void SMTPClient::reset(void) {
     sock.nodelay(true);
     exts.erase();
     ext_8bitmime = ext_chunking = ext_smtputf8 = lmtp = pipelined = false;
@@ -1526,12 +1607,6 @@ bool SMTPClient::connect(const Sockaddr &addr, uint to) {
     resultsv.clear();
     timeout(rtmo, wtmo);
     dropinput();
-    if (!onconnect()) {
-	sts = T("000 socket handshake failed: ") + sock.errstr();
-	sock.close();
-	return false;
-    }
-    return sendcmd({}, nullptr, 220, false);
 }
 
 // RFC 5321 3.2: fall back to HELO for a server without ESMTP
@@ -1543,6 +1618,11 @@ bool SMTPClient::hello(tstring_view c, const tchar *domain) {
     if (!sendcmd(c, domain ? domain : Sockaddr::hostname().c_str(), 250,
 	false))
 	return false;
+    greeted(c);
+    return true;
+}
+
+void SMTPClient::greeted(tstring_view c) {
     // the greeting line is followed by one extension per line
     size_t nl = multi.find('\n');
 
@@ -1558,14 +1638,23 @@ bool SMTPClient::hello(tstring_view c, const tchar *domain) {
     dlogd(Log::mod(T("smtp")), Log::cmd(c), Log::kv(T("exts"), exts),
 	Log::kv(T("chunking"), ext_chunking), Log::kv(T("smtputf8"),
 	ext_smtputf8));
-    return true;
 }
 
 bool SMTPClient::from(const tchar *id, const tchar *parms) {
     tstring sent(id), s;
 
-    // replies left from an abandoned pipelined transaction
+    // replies left from an abandoned pipelined transaction; async rset() reads
+    // them without blocking
+    if (asyncdata && !expectv.empty()) {
+	sts = T("000 replies pending");
+	return false;
+    }
     replies();
+    if (strm == &bstrm && datasent && !chunked) {
+	unhold();			// the server waits for the message
+	return disconnect();
+    }
+    unhold();
     tov.clear();
     ccv.clear();
     bccv.clear();
@@ -1584,6 +1673,8 @@ bool SMTPClient::from(const tchar *id, const tchar *parms) {
     if (!envarg(T("from"), sent, parms, true, true, s, &utf8decl))
 	return false;
     frm = sent.empty() ? T("<>") : std::move(sent);
+    if (asyncdata && !pipelined && !fstrm)
+	hold();
     return cmd(T("MAIL FROM:"), s.c_str());
 }
 
@@ -1780,9 +1871,13 @@ bool SMTPClient::vrfy(const tchar *id, const tchar *parms) {
 }
 
 bool SMTPClient::vrfy(const RFC822Addr &addr, const tchar *parms) {
+    pipelined = false;
+    return verify(addr, parms);
+}
+
+bool SMTPClient::verify(const RFC822Addr &addr, const tchar *parms) {
     bool ret = true;
 
-    pipelined = false;
     if (!addr.size() || masked(addr))
 	return false;
     for (uint u = 0; u < addr.size(); ++u) {
@@ -1790,7 +1885,7 @@ bool SMTPClient::vrfy(const RFC822Addr &addr, const tchar *parms) {
 
 	// 252: cannot verify but will accept
 	ret = envarg(T("vrfy"), id, parms, false, false, arg) &&
-	    (cmd(T("VRFY"), arg.c_str()) || code() == 252) && ret;
+	    (cmd(T("VRFY"), arg.c_str(), 252) || code() / 100 == 2) && ret;
     }
     return ret;
 }
@@ -2006,7 +2101,7 @@ bool SMTPClient::data(const void *p, size_t sz, const tchar *type,
 }
 
 bool SMTPClient::startdata() {
-    if (usebdat && ext_chunking && !fstrm) {
+    if (usebdat && ext_chunking && !fstrm && !serial) {
 	datasent = true;
 	buffer(true);
 	return true;
@@ -2014,6 +2109,13 @@ bool SMTPClient::startdata() {
 
     bool ret = cmd(T("DATA"), nullptr, 354);
 
+    // RFC 2920: the message waits for the 354 so enddata() sends it
+    if (pipelined && asyncdata) {
+	if (ret)
+	    strm = &bstrm;
+	datasent = ret;
+	return ret;
+    }
     if (pipelined) {
 	pipelined = false;
 	ret = ret && replies();
@@ -2041,12 +2143,6 @@ bool SMTPClient::bdat(const void *start, size_t sz, bool last) {
 	dlogd(Log::mod(T("smtp")), Log::cmd(c), Log::kv(T("exts"), exts),
 	    Log::status(sts));
 	return false;
-    }
-    // the number of LMTP replies to LAST depends on the accepted recipients
-    if (last && lmtp && pipelined) {
-	pipelined = false;
-	if (!replies())
-	    return false;
     }
     if (!fits(sz) || !sendcmd(c, nullptr, CMD_NOREPLY, false))
 	return false;
@@ -2124,20 +2220,21 @@ bool SMTPClient::sendend(tstring_view c) {
 
     if (fstrm)
 	return sendcmd(c, nullptr, 250, false);
+    if (strm == &bstrm) {		// held until the DATA reply
+	bstrm.write(".\r\n", 3);
+	strm = &sstrm;
+	pipelined = serial = false;
+	expectv.push_back({ {}, 250, lmtp, bstrm.view().size() });
+	return bstrm.good();
+    }
     if (!pipelined && !lmtp)
 	return sendcmd(c, nullptr, CMD_NOREPLY, false);
     pipelined = true;
     ret = sendcmd(c, nullptr, 250, false);
     pipelined = false;
-    if (!ret)
-	return false;
-    if (lmtp && !acceptedv.empty()) {
-	expectv.pop_back();
-	for (const auto &r : acceptedv)
-	    expectv.emplace_back(r, 250, true);
-    }
-    refused = rejectedv.size();
-    return true;
+    if (ret && lmtp)
+	expectv.back().delivery = true;	// tally() expands it
+    return ret;
 }
 
 bool SMTPClient::endreply(void) {
@@ -2188,25 +2285,60 @@ bool SMTPClient::stuff(const void *data, size_t sz, bool dotstuff) {
 	sendchunk(false));
 }
 
-bool AsyncSMTPClient::enddata(DispatchObjCB cb, DispatchObj &co) {
-    bool ret;
+string AsyncSMTPClient::ace(const tchar *name) {
+    string s(tstringtoastring(tstring(name)));
 
-    nowait = true;
-    ret = SMTPClient::enddata();
-    nowait = false;
-    return ret && wait(cb, co, true);
+    if (ranges::none_of(s, [](char c) { return (uchar)c >= 0x80; }))
+	return s;
+    return Resolver::domain_to_ace(s);
 }
 
-bool AsyncSMTPClient::rcpt(const tchar *id, DispatchObjCB cb, DispatchObj &co,
-    const tchar *parms) {
-    const bool p = pipelined;
-    bool ret;
+bool AsyncSMTPClient::auth(const tchar *id, const tchar *pass,
+    DispatchCallback cb) {
+    string aid(tchartoachar(id)), apass(tchartoachar(pass));
 
-    refused = rejectedv.size();
-    pipelined = true;			// record the reply to read it later
-    ret = SMTPClient::rcpt(id, parms);
-    pipelined = p;
-    return ret && wait(cb, co, false);
+    if (!exts_find(T("AUTH "))) {
+	// return "success" if server is open and does not allow auth
+	caller = cb;
+	finish(true);
+	return true;
+    } else if (exts_find(T(" PLAIN"))) {
+	return send(T("AUTH PLAIN"), sasl64('\0' + aid + '\0' + apass).c_str(),
+	    235, Phase::Cmd, cb);
+    } else if (exts_find(T(" LOGIN"))) {
+	secret = sasl64(apass);
+	return send(T("AUTH LOGIN"), sasl64(aid).c_str(), 334, Phase::Login,
+	    cb);
+    }
+    return false;
+}
+
+bool AsyncSMTPClient::begin(vector<string> &&names, DispatchCallback cb,
+    ushort port, uint timeout) {
+    if (!dns) {
+	sts = T("000 no resolver");
+	return false;
+    }
+    if (names.empty() || ranges::contains(names, string_view())) {
+	sts = T("000 invalid host");
+	return false;
+    }
+    hosts = std::move(names);
+    caller = cb;
+    cport = port;
+    cto = timeout;
+    hostidx = 0;
+    phase = Phase::Greet;
+    return true;
+}
+
+// a later command of a sequence; the callback runs if it cannot be sent
+void AsyncSMTPClient::chain(tstring_view c, const tchar *arg, int retcode,
+    Phase p) {
+    if (!send(c, arg, retcode, p, caller)) {
+	okay = false;
+	caller.ready();
+    }
 }
 
 // process replies as they arrive so completing never blocks
@@ -2214,14 +2346,28 @@ void AsyncSMTPClient::check(bool timedout) {
     int r = fstrm ? 1 : -1;
 
     if (timedout) {
+	(void)waiter.close();
 	disconnect();
     } else if (!fstrm) {
 	auto &sb = *sstrm.rdbuf();
 
-	for (r = bufreplies(); !r; r = bufreplies()) {
-	    const int n = sb.fill();
+	for (r = bufreplies(); !r || (r > 0 && held()); r = bufreplies()) {
+	    int n;
 
+	    if (r > 0) {		// a reply is in so held bytes follow
+		sock.blocking(true);
+		if ((r = release()) <= 0) {
+		    if (r < 0)
+			(void)waiter.close();
+		    r = -1;
+		    break;
+		}
+		sock.blocking(false);
+		continue;
+	    }
+	    n = sb.fill();
 	    if (n < 0) {		// EOF or error inside a reply
+		(void)waiter.close();
 		disconnect();
 		r = -1;
 		break;
@@ -2236,30 +2382,339 @@ void AsyncSMTPClient::check(bool timedout) {
     waiter.cancel();
     if (!fstrm)
 	sock.blocking(true);
+    if (phase == Phase::Greet) {
+	if (r > 0 && code() == 220) {
+	    finish(true);
+	} else {			// RFC 5321 5.1: try the next address
+	    (void)waiter.close();
+	    nextaddr();
+	}
+	return;
+    }
     if (r < 0) {
 	dropexpect();
 	okay = false;
-    } else if (!end) {
+	secret.clear();
+    } else if (phase == Phase::Rcpt) {
 	okay = settled() && rejectedv.size() == refused;
+    } else if (phase == Phase::Vrfy) {
+	okay = settled();
+    } else if (phase != Phase::End) {
+	next(settled());
+	return;
     } else if (expectv.empty()) {
 	okay = fstrm || code() == 250;
     } else {
 	okay = settled() && rcptsok();
     }
-    caller->ready(done);
+    if (r < 0 || phase != Phase::Rcpt)
+	unhold();
+    caller.ready();
 }
 
-bool AsyncSMTPClient::wait(DispatchObjCB cb, DispatchObj &co, bool e) {
+bool AsyncSMTPClient::cmd(tstring_view c, DispatchCallback cb,
+    const tchar *arg, int retcode) {
+    return send(c, arg, retcode, Phase::Cmd, cb);
+}
+
+bool AsyncSMTPClient::connect(const tchar *host, DispatchCallback cb,
+    ushort port, uint timeout) {
+    return mx(vector<string>{ace(host)}, cb, port, timeout);
+}
+
+void AsyncSMTPClient::connected(void) {
+    int e = 0;
+
+    if (waiter.reason() == DispatchTimeout) {
+	e = ETIMEDOUT;
+    } else {
+	if (!waiter.getsockopt(SOL_SOCKET, SO_ERROR, e))
+	    e = waiter.err();
+	if (!e && waiter.error())
+	    e = waiter.err() ? waiter.err() : ECONNRESET;
+    }
+    if (e) {
+	sts = T("000 socket connect failed: ") + tstring(tstrerror(e));
+	dlogd(Log::mod(T("smtp")), Log::cmd(T("connect")), Log::kv(T("addr"),
+	    peer.str()), Log::error(tstrerror(e)));
+	nextaddr();
+	return;
+    }
+    reset();
+    if (!onconnect()) {
+	sts = T("000 socket handshake failed: ") + sock.errstr();
+	(void)waiter.close();
+	nextaddr();
+    } else if (sock.layer()) {
+	shake();
+    } else {
+	greet();
+    }
+}
+
+bool AsyncSMTPClient::ehlo(const tchar *domain, DispatchCallback cb) {
+    helohost = domain ? domain : Sockaddr::hostname();
+    return send(T("EHLO"), helohost.c_str(), 250, Phase::Ehlo, cb);
+}
+
+bool AsyncSMTPClient::enddata(DispatchCallback cb) {
+    bool ret;
+
+    nowait = true;
+    ret = SMTPClient::enddata();
+    nowait = false;
+    return ret && wait(cb, Phase::End);
+}
+
+void AsyncSMTPClient::finish(bool ok) {
+    if (!ok)
+	(void)waiter.close();
+    okay = ok;
+    caller.ready();
+}
+
+void AsyncSMTPClient::greet(void) {
+    phase = Phase::Greet;
+    check(false);
+}
+
+bool AsyncSMTPClient::helo(const tchar *domain, DispatchCallback cb) {
+    helohost = domain ? domain : Sockaddr::hostname();
+    return send(T("HELO"), helohost.c_str(), 250, Phase::Helo, cb);
+}
+
+bool AsyncSMTPClient::lhlo(const tchar *domain, DispatchCallback cb) {
+    helohost = domain ? domain : Sockaddr::hostname();
+    return send(T("LHLO"), helohost.c_str(), 250, Phase::Lhlo, cb);
+}
+
+bool AsyncSMTPClient::mx(const tchar *domain, DispatchCallback cb, ushort port,
+    uint timeout) {
+    if (!begin(vector<string>{ace(domain)}, cb, port, timeout))
+	return false;
+    if (fstrm) {
+	finish(true);
+    } else {
+	mxdns->lookup({ waiter, Waiter::resolvedmx }, hosts[0]);
+    }
+    return true;
+}
+
+bool AsyncSMTPClient::mx(vector<string> exchangers, DispatchCallback cb,
+    ushort port, uint timeout) {
+    if (!begin(std::move(exchangers), cb, port, timeout))
+	return false;
+    if (fstrm)
+	finish(true);
+    else
+	nexthost();
+    return true;
+}
+
+// every reply to a sequence command is in
+void AsyncSMTPClient::next(bool ok) {
+    switch (phase) {
+    case Phase::Ehlo:
+	// RFC 5321 3.2: fall back to HELO for a server without ESMTP
+	if (!ok && code() / 100 == 5) {
+	    chain(T("HELO"), helohost.c_str(), 250, Phase::Helo);
+	    return;
+	}
+	[[fallthrough]];
+    case Phase::Helo:
+    case Phase::Lhlo:
+	if (!ok)
+	    break;
+	greeted(phase == Phase::Ehlo ? T("EHLO") : phase == Phase::Lhlo ?
+	    T("LHLO") : T("HELO"));
+	if (!tlswanted())
+	    break;
+	if (!exts_find(T("STARTTLS"))) {
+	    sts = T("000 STARTTLS not offered");
+	    (void)waiter.close();
+	    ok = false;
+	    break;
+	}
+	rehello = true;
+	chain(T("STARTTLS"), nullptr, 220, Phase::Starttls);
+	return;
+    case Phase::Login: {
+	const tstring pass(std::move(secret));
+
+	if (!ok)
+	    break;
+	chain(pass, nullptr, 235, Phase::Cmd);
+	return;
+    }
+    case Phase::Quit:
+	(void)waiter.close();
+	ok = ok || code() == 421;
+	break;
+    case Phase::Starttls:
+	if (!ok)
+	    break;
+	dropinput();			// plaintext read ahead of the handshake
+	if (tlslayer()) {
+	    phase = Phase::Tls;
+	    shake();
+	    return;
+	}
+	sts = T("000 TLS setup failed");
+	(void)waiter.close();
+	ok = false;
+	break;
+    case Phase::Xclient:
+	// a server that resets the session after XCLIENT replies with a 220
+	ok = ok || code() == 220;
+	break;
+    default:
+	break;
+    }
+    okay = ok;
+    caller.ready();
+}
+
+void AsyncSMTPClient::nextaddr(void) {
+    if (addridx == dns->addresses().size()) {
+	nexthost();
+	return;
+    }
+    peer = dns->addresses()[addridx++];
+    waiter.connect(peer, cto == SOCK_INFINITE ? DispatchTimer::DSP_NEVER :
+	cto);
+}
+
+void AsyncSMTPClient::nexthost(void) {
+    if (hostidx == hosts.size())
+	finish(false);
+    else
+	dns->lookup({ waiter, Waiter::resolved }, hosts[hostidx++], cport);
+}
+
+bool AsyncSMTPClient::rcpt(const tchar *id, DispatchCallback cb,
+    const tchar *parms) {
+    const bool p = pipelined;
+    bool ret;
+
+    refused = rejectedv.size();
+    pipelined = true;			// record the reply to read it later
+    ret = SMTPClient::rcpt(id, parms);
+    pipelined = p;
+    return ret && wait(cb, Phase::Rcpt);
+}
+
+void AsyncSMTPClient::resolved(void) {
+    if (const int e = dns->err(); e) {
+	sts = T("000 resolve failed: ") + tstring(tstrerror(e));
+	dlogd(Log::mod(T("smtp")), Log::cmd(T("resolve")), Log::kv(T("host"),
+	    astringtotstring(hosts[hostidx - 1])), Log::error(tstrerror(e)));
+	nexthost();
+    } else {
+	addridx = 0;
+	nextaddr();
+    }
+}
+
+void AsyncSMTPClient::resolvedmx(void) {
+    if (const int e = mxdns->err(); e) {
+	sts = T("000 MX lookup failed: ") + tstring(tstrerror(e));
+	dlogd(Log::mod(T("smtp")), Log::cmd(T("mx")),
+	    Log::error(tstrerror(e)));
+	finish(false);
+    } else {
+	hosts = mxdns->hosts();
+	nexthost();
+    }
+}
+
+bool AsyncSMTPClient::quit(DispatchCallback cb) {
+    pipelined = false;
+    if (send(T("QUIT"), nullptr, 221, Phase::Quit, cb))
+	return true;
+    (void)waiter.close();
+    return false;
+}
+
+bool AsyncSMTPClient::rset(DispatchCallback cb) {
+    pipelined = false;
+    return send(T("RSET"), nullptr, 250, Phase::Cmd, cb);
+}
+
+// cb runs when the reply to c arrives
+bool AsyncSMTPClient::send(tstring_view c, const tchar *arg, int retcode,
+    Phase p, DispatchCallback cb) {
+    if (!sendcmd(c, arg, fstrm ? retcode : CMD_NOREPLY, true))
+	return false;
+    if (!fstrm)
+	expectv.push_back({ {}, retcode, false, strm == &bstrm ?
+	    bstrm.view().size() : 0 });
+    return wait(cb, p);
+}
+
+bool AsyncSMTPClient::vrfy(const tchar *id, DispatchCallback cb,
+    const tchar *parms) {
+    resultsv.clear();
+    if (!fstrm)
+	hold();
+    if (verify(RFC822Addr(id, true), parms))
+	return wait(cb, Phase::Vrfy);
+    dropexpect();
+    unhold();
+    return false;
+}
+
+void AsyncSMTPClient::shake(void) {
+    int ret = -1;
+
+    if (!waiter.error() && (ret = waiter.handshake(Waiter::onshake, cto ==
+	SOCK_INFINITE ? DispatchTimer::DSP_NEVER : cto)) > 0) {
+	if (phase != Phase::Tls) {
+	    greet();
+	    return;
+	}
+	exts.erase();
+	ext_8bitmime = ext_chunking = ext_smtputf8 = false;
+	if (!rehello)
+	    finish(true);
+	else if (lmtp)
+	    chain(T("LHLO"), helohost.c_str(), 250, Phase::Lhlo);
+	else
+	    chain(T("EHLO"), helohost.c_str(), 250, Phase::Ehlo);
+    } else if (ret < 0) {
+	sts = T("000 TLS handshake failed: ") + (waiter.reason() ==
+	    DispatchTimeout ? tstring(T("timeout")) : sock.errstr());
+	dlogd(Log::mod(T("smtp")), Log::cmd(T("handshake")), Log::kv(T("addr"),
+	    peer.str()), Log::error(sts));
+	if (phase == Phase::Tls) {
+	    finish(false);
+	} else {
+	    (void)waiter.close();
+	    nextaddr();
+	}
+    }
+}
+
+bool AsyncSMTPClient::starttls(DispatchCallback cb) {
+    rehello = false;
+    return send(T("STARTTLS"), nullptr, 220, Phase::Starttls, cb);
+}
+
+bool AsyncSMTPClient::wait(DispatchCallback cb, Phase p) {
     if (!fstrm && (!sstrm.flush() || !sock.blocking(false))) {
+	(void)waiter.close();
 	disconnect();
 	dropexpect();
+	unhold();
 	return false;
     }
-    caller = &co;
-    done = cb;
-    end = e;
+    caller = cb;
+    phase = p;
     check(false);
     return true;
+}
+
+bool AsyncSMTPClient::xclient(const tchar *xclient_cmd, DispatchCallback cb) {
+    return send(T("XCLIENT"), xclient_cmd, 250, Phase::Xclient, cb);
 }
 
 static constexpr const tchar *NonASCII = T("Non-ASCII character");
