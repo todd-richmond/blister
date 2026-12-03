@@ -337,7 +337,7 @@ public:
 	} else if constexpr (is_integral_v<T>) {
 	    if constexpr (is_same_v<C, char> || is_same_v<C, wchar_t>) {
 		sb.template format<numeric_limits<T>::digits10 + 2>(
-		    [&](C *b, C *e) { return to_chars(b, e, val).ptr; });
+		    [val](C *b, C *e) { return to_chars(b, e, val).ptr; });
 	    } else {
 		char nbuf[numeric_limits<T>::digits10 + 2];
 		C buf[std::size(nbuf)];
@@ -353,7 +353,7 @@ public:
 	} else if constexpr (is_floating_point_v<T>) {
 	    if constexpr (is_same_v<C, char> || is_same_v<C, wchar_t>) {
 		// %.6g like ostream; always fits
-		sb.template format<40>([&](C *b, C *e) {
+		sb.template format<40>([val](C *b, C *e) {
 		    return to_chars(b, e, val, chars_format::general, 6).ptr;
 		});
 	    } else {

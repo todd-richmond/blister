@@ -623,7 +623,9 @@ private:
 
     // retransmit deadline of one send; stale once the request is answered
     struct Retry {
-	bool operator >(const Retry &r) const { return due > r.due; }
+	friend auto operator <=>(const Retry &a, const Retry &b) {
+	    return a.due <=> b.due;
+	}
 
 	usec_t due;
 	ushort id;
@@ -876,7 +878,7 @@ class Resolver::Impl: nocopy {
 public:
     using HostMap = unordered_map<string, vector<Sockaddr>, strhash,
 	    equal_to<>>;
-    using RevMap = unordered_map<tstring, string>;
+    using RevMap = unordered_map<tstring, string, strhash, equal_to<>>;
     using Stamp = array<uint64_t, 4>;	// inode, size, mtime and ctime
 
     // refreshes when a watched file changes and rescans local addresses
@@ -1718,11 +1720,13 @@ void Resolver::Cache::query(Request &dr, const Query &q) {
     const Entry *hit = nullptr;
     ushort id;
     Node *node = nullptr;
-    Entry *pre = nullptr;
-    bool created = false, stale = false;
+    const Entry *pre = nullptr;
+    bool created = false;
     int rv;
 
     if (maxttl) {
+	bool stale = false;
+
 	while (!expq.empty() && expq.top().first <= now)
 	    expire_top();
 
@@ -2336,7 +2340,6 @@ void Resolver::Addr::cancel(void) {
 }
 
 void Resolver::Addr::lookup(DispatchCallback cb, string_view name, ushort p) {
-    Resolver::Impl &im = *resolver.impl;
     string key;
     Sockaddr sa;
 
@@ -2361,6 +2364,7 @@ void Resolver::Addr::lookup(DispatchCallback cb, string_view name, ushort p) {
     if (key.size() > 1 && key.back() == '.')
 	key.pop_back();
     {
+	Resolver::Impl &im = *resolver.impl;
 	const FastLocker lkr(im.lock);
 	const auto it = im.hostmap.find(key);
 	const bool v4 = !im.addrconfig || im.have4;
@@ -2533,7 +2537,7 @@ void Resolver::MX::done(void) {
 		owner.swap(nm);
 	} else if (rr.type == DNSType::MX && rr.rdata.size() > 2 &&
 	    resp.name(rr.rdata.data() + 2, nm)) {
-	    mxs.push_back({be16(rr.rdata.data()), (uint)rng(), nm});
+	    mxs.emplace_back(be16(rr.rdata.data()), (uint)rng(), nm);
 	}
     }
     if (mxs.size() == 1 && mxs[0].host.empty()) {
@@ -2570,8 +2574,6 @@ void Resolver::Name::cancel(void) {
 }
 
 void Resolver::Name::done(void) {
-    string nm, owner(qname);
-
     if (resp.err())
 	result = resp.err();
     else if (resp.rcode() == 2)
@@ -2579,6 +2581,8 @@ void Resolver::Name::done(void) {
     else if (resp.rcode() && resp.rcode() != 3)
 	result = EIO;
     if (!result && !resp.rcode()) {
+	string nm, owner(qname);
+
 	for (const auto &rr : resp.answers()) {	// RFC 2317 CNAMEs first
 	    if (!resp.name(resp.getBuf() + rr.name, nm) || nm != owner)
 		continue;

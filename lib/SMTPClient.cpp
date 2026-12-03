@@ -1478,7 +1478,7 @@ void SMTPClient::tally(void) {
 	if (!acceptedv.empty()) {
 	    expectv.pop_back();
 	    for (const auto &r : acceptedv)
-		expectv.push_back({ r, 250, true, 0 });
+		expectv.emplace_back(r, 250, true, 0);
 	    e = &expectv[gotn];
 	}
     }
@@ -1511,9 +1511,9 @@ bool SMTPClient::settled(void) {
 }
 
 bool SMTPClient::replies() {
-    int r;
-
     while (gotn < expectv.size()) {
+	int r;
+
 	if (held() && (r = release()) <= 0) {
 	    if (r < 0)
 		sock.close();
@@ -2513,20 +2513,22 @@ bool AsyncSMTPClient::mx(vector<string> exchangers, DispatchCallback cb,
 
 // every reply to a sequence command is in
 void AsyncSMTPClient::next(bool ok) {
+    using enum Phase;
+
     switch (phase) {
-    case Phase::Ehlo:
+    case Ehlo:
 	// RFC 5321 3.2: fall back to HELO for a server without ESMTP
 	if (!ok && code() / 100 == 5) {
-	    chain(T("HELO"), helohost.c_str(), 250, Phase::Helo);
+	    chain(T("HELO"), helohost.c_str(), 250, Helo);
 	    return;
 	}
 	[[fallthrough]];
-    case Phase::Helo:
-    case Phase::Lhlo:
+    case Helo:
+    case Lhlo:
 	if (!ok)
 	    break;
-	greeted(phase == Phase::Ehlo ? T("EHLO") : phase == Phase::Lhlo ?
-	    T("LHLO") : T("HELO"));
+	greeted(phase == Ehlo ? T("EHLO") : phase == Lhlo ? T("LHLO") :
+	    T("HELO"));
 	if (!tlswanted())
 	    break;
 	if (!exts_find(T("STARTTLS"))) {
@@ -2536,26 +2538,26 @@ void AsyncSMTPClient::next(bool ok) {
 	    break;
 	}
 	rehello = true;
-	chain(T("STARTTLS"), nullptr, 220, Phase::Starttls);
+	chain(T("STARTTLS"), nullptr, 220, Starttls);
 	return;
-    case Phase::Login: {
+    case Login: {
 	const tstring pass(std::move(secret));
 
 	if (!ok)
 	    break;
-	chain(pass, nullptr, 235, Phase::Cmd);
+	chain(pass, nullptr, 235, Cmd);
 	return;
     }
-    case Phase::Quit:
+    case Quit:
 	(void)waiter.close();
 	ok = ok || code() == 421;
 	break;
-    case Phase::Starttls:
+    case Starttls:
 	if (!ok)
 	    break;
 	dropinput();			// plaintext read ahead of the handshake
 	if (tlslayer()) {
-	    phase = Phase::Tls;
+	    phase = Tls;
 	    shake();
 	    return;
 	}
@@ -2563,7 +2565,7 @@ void AsyncSMTPClient::next(bool ok) {
 	(void)waiter.close();
 	ok = false;
 	break;
-    case Phase::Xclient:
+    case Xclient:
 	// a server that resets the session after XCLIENT replies with a 220
 	ok = ok || code() == 220;
 	break;
@@ -2664,11 +2666,12 @@ bool AsyncSMTPClient::vrfy(const tchar *id, DispatchCallback cb,
 }
 
 void AsyncSMTPClient::shake(void) {
+    using enum Phase;
     int ret = -1;
 
     if (!waiter.error() && (ret = waiter.handshake(Waiter::onshake, cto ==
 	SOCK_INFINITE ? DispatchTimer::DSP_NEVER : cto)) > 0) {
-	if (phase != Phase::Tls) {
+	if (phase != Tls) {
 	    greet();
 	    return;
 	}
@@ -2677,15 +2680,15 @@ void AsyncSMTPClient::shake(void) {
 	if (!rehello)
 	    finish(true);
 	else if (lmtp)
-	    chain(T("LHLO"), helohost.c_str(), 250, Phase::Lhlo);
+	    chain(T("LHLO"), helohost.c_str(), 250, Lhlo);
 	else
-	    chain(T("EHLO"), helohost.c_str(), 250, Phase::Ehlo);
+	    chain(T("EHLO"), helohost.c_str(), 250, Ehlo);
     } else if (ret < 0) {
 	sts = T("000 TLS handshake failed: ") + (waiter.reason() ==
 	    DispatchTimeout ? tstring(T("timeout")) : sock.errstr());
 	dlogd(Log::mod(T("smtp")), Log::cmd(T("handshake")), Log::kv(T("addr"),
 	    peer.str()), Log::error(sts));
-	if (phase == Phase::Tls) {
+	if (phase == Tls) {
 	    finish(false);
 	} else {
 	    (void)waiter.close();

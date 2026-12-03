@@ -201,7 +201,7 @@ private:
 	}
 	unblock();
     }
-    void reaping(Entry &) {}
+    void reaping(Entry &) const {}
     D &self(void) { return static_cast<D &>(*this); }
     C *take(Entry &e) {
 	++e.inuse;
