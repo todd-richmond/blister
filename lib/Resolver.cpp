@@ -2603,7 +2603,6 @@ void Resolver::Name::done(void) {
 
 void Resolver::Name::lookup(DispatchCallback cb, const Sockaddr &addr) {
     static constexpr char hex[] = "0123456789abcdef";
-    Resolver::Impl &im = *resolver.impl;
 
     caller = cb;
     host.clear();
@@ -2614,6 +2613,7 @@ void Resolver::Name::lookup(DispatchCallback cb, const Sockaddr &addr) {
 	return;
     }
     {
+	Resolver::Impl &im = *resolver.impl;
 	const tstring ip(addr.ip());
 	const FastLocker lkr(im.lock);
 	const auto it = im.revmap.find(ip);

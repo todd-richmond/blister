@@ -170,8 +170,9 @@ template<class B>
 class SMTPTLSClientT: public B {
 public:
     template<class X = B> requires default_initializable<X>
-    explicit SMTPTLSClientT(TLSContext &ctx = TLSContext::client()):
-	tctx(&ctx) {}
+    SMTPTLSClientT(): tctx(&TLSContext::client()) {}
+    template<class X = B> requires default_initializable<X>
+    explicit SMTPTLSClientT(TLSContext &ctx): tctx(&ctx) {}
     template<class P> requires constructible_from<B, P &>
     explicit SMTPTLSClientT(P &p, TLSContext &ctx = TLSContext::client()):
 	B(p), tctx(&ctx) {}
