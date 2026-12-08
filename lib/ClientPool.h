@@ -59,13 +59,13 @@ public:
 	for (const auto &s : list) {
 	    const size_t start = labels.size();
 
-	    strs.push_back(HTTPResponse::metrichost(s->addr));
-	    labels.push_back({"pool", pool});
-	    labels.push_back({"server_address", strs.back()});
-	    strs.push_back(to_string((uint)s->addr.port()));
-	    labels.push_back({"server_port", strs.back()});
-	    entries.push_back({s->stats, PrometheusLabels(labels.data() + start,
-		3)});
+	    strs.emplace_back(HTTPResponse::metrichost(s->addr));
+	    labels.push_back({"pool", pool}); // NOSONAR
+	    labels.push_back({"server_address", strs.back()}); // NOSONAR
+	    strs.emplace_back(to_string((uint)s->addr.port()));
+	    labels.push_back({"server_port", strs.back()}); // NOSONAR
+	    entries.emplace_back(s->stats, PrometheusLabels(labels.data() +
+		start, 3));
 	}
 	PrometheusHTTPStats::report(w, "http_client", entries);
 
@@ -148,7 +148,8 @@ public:
     }
 
 protected:
-    struct Server: nocopy {
+    class Server: nocopy {
+    public:
 	explicit Server(const Sockaddr &sa): addr(sa) {}
 	virtual ~Server() = default;
 
@@ -167,7 +168,7 @@ protected:
 	c.stats(s.stats);			// s outlives c's requests
 	c.timing(id);
 	if constexpr (requires { c.tls(true); }) {
-	    if (tls)
+	    if (tls.has_value())
 		c.tls(*tls);
 	}
     }
@@ -193,7 +194,7 @@ protected:
 	}
     }
     // caller holds lck; avail is the number of servers considered
-    const shared_ptr<Server> *pick(uint &avail) {
+    const shared_ptr<Server> *pick(uint &avail) const {
 	const shared_ptr<Server> *best = nullptr;
 	usec_t now = 0;				// read only if one is down
 	double total = 0;
@@ -314,7 +315,8 @@ private:
  */
 template<class C = HTTPClient>
 class HTTPClientPool: public ClientPool {
-    struct Conn: Server {
+    class Conn: public Server {
+    public:
 	using Server::Server;
 
 	vector<unique_ptr<C>> idle;
@@ -520,7 +522,8 @@ private:
  */
 template<class C = AsyncHTTPClient>
 class AsyncHTTPClientPool: public ClientPool {
-    struct Conn: Server {
+    class Conn: public Server {
+    public:
 	using Server::Server;
 	~Conn() override {
 	    for (C *c : clients)

@@ -385,7 +385,7 @@ static void pooltest(HTTPTest &ht, Config &cfg, const Sockaddr &live,
 
 	check(sr->get(T("/")) && sr->status() == 200);
 
-	thread waiter([&] {
+	thread waiter([&spool, &fetched, &finished] {
 	    typename HTTPClientPool<S>::Request w(*spool);
 
 	    fetched = w.get(T("/")) && w.status() == 200;

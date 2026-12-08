@@ -2279,8 +2279,8 @@ bool SMTPClient::stuff(const void *data, size_t sz, bool dotstuff, bool keep) {
     if (chunked && strm == &bstrm && sz >= BDAT_CHUNK)
 	return bigchunk(data, sz, dotstuff);
     if (keep && strm == &bstrm && !chunked) {	// release() sends it
-	heldv.push_back({ (const char *)data, bstrm.view().size(), sz,
-	    dotstuff });
+	heldv.emplace_back((const char *)data, bstrm.view().size(), sz,
+	    dotstuff);
 	return bstrm.good();
     }
     stuffout(*strm, (const char *)data, sz, dotstuff);
@@ -2289,7 +2289,7 @@ bool SMTPClient::stuff(const void *data, size_t sz, bool dotstuff, bool keep) {
 }
 
 void SMTPClient::stuffout(ostream &os, const char *start, size_t sz, bool
-    dotstuff) {
+    dotstuff) const {
     const char *end = start + sz;
     const char *p = start, *pp = start;
     const auto scan = chunked ? stuffscan<false> : stuffscan<true>;

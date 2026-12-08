@@ -132,7 +132,7 @@ public:
 private:
     Type cur = Counter;
     vector<string> families;
-    unordered_map<string, size_t> familyindex;
+    unordered_map<string, size_t, strhash, equal_to<>> familyindex;
     string name;
     vector<string> names;
     bool quote = false, skip = false;

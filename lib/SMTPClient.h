@@ -321,7 +321,7 @@ private:
     // keep: a held message refers to p until sent instead of copying it
     bool stuff(const void *p, size_t sz, bool dotstuff = true, bool keep =
 	false);
-    void stuffout(ostream &os, const char *p, size_t sz, bool dotstuff);
+    void stuffout(ostream &os, const char *p, size_t sz, bool dotstuff) const;
     void tally(void);
     void unhold(void);
     bool verify(const RFC822Addr &addr, const tchar *parms);

@@ -309,7 +309,7 @@ void HTTPResponse::timingkey(tstring &out, string_view verb, tstring_view id) {
     static constexpr tstring_view pfx = T("http::");
 
     out.resize_and_overwrite(pfx.size() + verb.size() + (id.empty() ? 0 :
-	id.size() + 2), [&](tchar *p, size_t n) {
+	id.size() + 2), [verb, id](tchar *p, size_t n) {
 	p = ranges::copy(pfx, p).out;
 	for (const char c : verb)		// methods are ASCII
 	    *p++ = (tchar)(c >= 'A' && c <= 'Z' ? c | 0x20 : c);
@@ -416,8 +416,9 @@ bool HTTPResponse::buildreq(string &out, tstring_view op, const tchar *path,
 	datasz <= MaxCopy - need;
 
     // one pass: no per-piece append capacity checks
-    out.resize_and_overwrite(need + (copy ? datasz : 0), [&](char *p,
-	size_t n) {
+    out.resize_and_overwrite(need + (copy ? datasz : 0), [&wireop, &wirepath,
+	&wirehdrs, &host, &len, defhost, chunked, keep, copy, data,
+	datasz](char *p, size_t n) {
 	auto put = [&p](string_view v) { p = ranges::copy(v, p).out; };
 
 	put(wireop);
