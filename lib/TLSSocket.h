@@ -36,11 +36,11 @@ struct ssl_ctx_st;
  * makes a connected Socket TLS: run Socket::handshake() or
  * DispatchIOSocket::handshake() next. A server without tls.certfile
  * self-signs tls.keyfile, a PEM ~/.ssh/id_* key unless tls.sshkey is false,
- * or an ephemeral EC key (Windows: a persisted "Blister TLS" CNG key). Clients verify the peer's
- * chain against the system or tls.cacert* CAs and its host name or IP unless
- * tls.verify is false and resume sessions per host and peer address. init()
- * may be called again to reload. Built without TLS, a server init() with
- * tls.enable and every layer() fail
+ * or an ephemeral EC key (Windows: a persisted "Blister TLS" CNG key).
+ * Clients verify the peer's chain against the system or tls.cacert* CAs and
+ * its host name or IP unless tls.verify is false and resume sessions per host
+ * and peer address. init() may be called again to reload. Built without TLS,
+ * a server init() with tls.enable and every layer() fail
  */
 class BLISTERTLS TLSContext: nocopy {
 public:
@@ -101,17 +101,14 @@ private:
 };
 
 /*
- * HTTPClient that connects with TLS when tls(true) or sect.tls.enable is set
- * or upgrades a connection with starttls()
+ * HTTPClient that connects with TLS when tls(true) or, if unset, to port 443
+ * or 8443, or upgrades a connection with starttls()
  */
 class BLISTERTLS HTTPTLSClient: public HTTPClient {
 public:
     explicit HTTPTLSClient(TLSContext &ctx = TLSContext::client()):
 	tctx(ctx) {}
 
-    void configure(const Config &cfg, const tchar *sect) {
-	implicit = cfg.get(T("tls.enable"), false, sect);
-    }
     bool secure(void) const { return sock.layer() != nullptr; }
     // TLS over the current connection, such as a shared fd or proxy tunnel
     bool starttls(void);
@@ -119,52 +116,52 @@ public:
     void tls(bool on) { implicit = on; }
 
 protected:
-    bool onconnect(void) override { return !implicit || starttls(); }
+    bool onconnect(void) override {
+	return !implicit.value_or(addr.port() == 443 || addr.port() == 8443) ||
+	    starttls();
+    }
 
 private:
     TLSContext &tctx;
-    bool implicit = false;
+    optional<bool> implicit;
 };
 
-// AsyncHTTPClient with TLS at connect for tls(true) or sect.tls.enable. URL
-// constructors default to TLS for https
+// AsyncHTTPClient with TLS at connect for tls(true), an https URL or, if
+// neither, port 443 or 8443
 class BLISTERTLS AsyncHTTPTLSClient: public AsyncHTTPClient {
 public:
-    AsyncHTTPTLSClient(Dispatcher &d, const Sockaddr &sa, Timing *tm = nullptr,
-	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(d, sa, tm),
+    AsyncHTTPTLSClient(Dispatcher &d, const Sockaddr &sa,
+	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(d, sa),
 	tctx(ctx) {}
-    AsyncHTTPTLSClient(DispatchObj &parent, const Sockaddr &sa, Timing *tm =
-	nullptr, TLSContext &ctx = TLSContext::client()):
-	AsyncHTTPClient(parent, sa, tm), tctx(ctx) {}
-    AsyncHTTPTLSClient(Dispatcher &d, Resolver &r, const URL &url, Timing *tm =
-	nullptr, TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(d, r,
-	url, tm), tctx(ctx), implicit(url.prot() == T("https")) {}
+    AsyncHTTPTLSClient(DispatchObj &parent, const Sockaddr &sa,
+	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(parent, sa),
+	tctx(ctx) {}
+    AsyncHTTPTLSClient(Dispatcher &d, Resolver &r, const URL &url,
+	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(d, r, url),
+	tctx(ctx), implicit(url.prot() == T("https")) {}
     AsyncHTTPTLSClient(DispatchObj &parent, Resolver &r, const URL &url,
-	Timing *tm = nullptr, TLSContext &ctx = TLSContext::client()):
-	AsyncHTTPClient(parent, r, url, tm), tctx(ctx),
-	implicit(url.prot() == T("https")) {}
+	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(parent, r,
+	url), tctx(ctx), implicit(url.prot() == T("https")) {}
 
-    void configure(const Config &cfg, const tchar *sect) {
-	implicit = cfg.get(T("tls.enable"), implicit, sect);
-    }
     // TLS for later connects
     void tls(bool on) { implicit = on; }
 
 protected:
     bool onconnect(Socket &s) override {
-	return !implicit || tctx.layer(s, TLSContext::sni(addr).c_str());
+	return !implicit.value_or(addr.port() == 443 || addr.port() == 8443) ||
+	    tctx.layer(s, TLSContext::sni(addr).c_str());
     }
 
 private:
     TLSContext &tctx;
-    bool implicit = false;
+    optional<bool> implicit;
 };
 
 /*
  * SMTP client (B is SMTPClient or AsyncSMTPClient) with implicit TLS (SMTPS)
- * when tls(true), sect.tls.enable or, if neither is set, port 465 (RFC 8314).
- * ehlo() and lhlo() run STARTTLS and greet again when starttls(true) or
- * sect.starttls.enable is set and fail if the server does not offer it
+ * when tls(true) or, if unset, port 465. ehlo() and lhlo() run
+ * STARTTLS and greet again when starttls(true) or, if unset, port 587 and
+ * fail if the server does not offer it
  */
 template<class B>
 class SMTPTLSClientT: public B {
@@ -180,11 +177,6 @@ public:
     SMTPTLSClientT(P &p, Resolver &r, TLSContext &ctx = TLSContext::client()):
 	B(p, r), tctx(&ctx) {}
 
-    void configure(const Config &cfg, const tchar *sect) {
-	if (cfg.exists(T("tls.enable"), sect))
-	    implicit = cfg.get(T("tls.enable"), false, sect);
-	upgrade = cfg.get(T("starttls.enable"), false, sect);
-    }
     using B::ehlo;
     using B::lhlo;
 
@@ -212,14 +204,16 @@ protected:
 	return tctx->layer(this->sock, TLSContext::sni(this->peer).c_str());
     }
     // NOLINTNEXTLINE(portability-template-virtual-member-function)
-    bool tlswanted(void) const override { return upgrade && !secure(); }
+    bool tlswanted(void) const override { return upgrading() && !secure(); }
 
 private:
     bool greet(bool lmtp, const tchar *domain);
+    bool upgrading(void) const {
+	return upgrade.value_or(this->peer.port() == 587);
+    }
 
     TLSContext *tctx;
-    optional<bool> implicit;
-    bool upgrade = false;
+    optional<bool> implicit, upgrade;
 };
 
 using AsyncSMTPTLSClient = SMTPTLSClientT<AsyncSMTPClient>;

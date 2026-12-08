@@ -34,6 +34,8 @@ Sample, unit and load-test programs for `lib/`.
 - `httpload` — `HTTPClient`: scriptable multithreaded HTTP load generator; accepts `https://` URLs.
 - `httptest` — `HTTPServer` with `AsyncHTTPClient` or `HTTPClient` (`-b`)
   - POST echo stress test with the `echotest` CLI; `-ssl` uses HTTPS.
+  - `-f` uses dedicated async connections with same-group callbacks instead
+    of the default async pool. `-b` uses the blocking pool.
   - `-u` checks `Resolver`/`URL` host resolution on connect (IDN, https).
 - `smtpload` — `SMTPClient`: scriptable multithreaded SMTP load generator
   - Script commands include `connect [tls]` (SMTPS), `ehlo`, `lhlo`, `starttls`, `auth`, `xclient`, `from`, `rcpt`, `vrfy`, `data`, `attach`, `mime`, `end`, `rset` and `quit`.

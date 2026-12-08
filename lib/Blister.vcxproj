@@ -502,6 +502,7 @@
     <ClCompile Include="HTTPClient.cpp" />
     <ClCompile Include="HTTPServer.cpp" />
     <ClCompile Include="Log.cpp" />
+    <ClCompile Include="Prometheus.cpp" />
     <ClCompile Include="Resolver.cpp" />
     <ClCompile Include="Service.cpp" />
     <ClCompile Include="SMTPClient.cpp" />
@@ -515,10 +516,12 @@
   <ItemGroup>
     <ClInclude Include="Config.h" />
     <ClInclude Include="Dispatch.h" />
+    <ClInclude Include="ClientPool.h" />
     <ClInclude Include="HTTPClient.h" />
     <ClInclude Include="HTTPServer.h" />
     <ClInclude Include="Log.h" />
     <ClInclude Include="LRUCache.h" />
+    <ClInclude Include="Prometheus.h" />
     <ClInclude Include="Resolver.h" />
     <ClInclude Include="Service.h" />
     <ClInclude Include="SMTPClient.h" />

@@ -26,6 +26,7 @@
 		90F85B183084835C00281C4E /* LRUCache.h in Headers */ = {isa = PBXBuildFile; fileRef = 90F85B173084835C00281C4E /* LRUCache.h */; };
 		90F85B1A308581D300281C4E /* ResourcePool.h in Headers */ = {isa = PBXBuildFile; fileRef = 90F85B19308581D300281C4E /* ResourcePool.h */; };
 		F7AA214313149FAF00272F6A /* Config.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA212A13149FAF00272F6A /* Config.cpp */; };
+		F7C0A00413149FAF00272F6A /* ClientPool.h in Headers */ = {isa = PBXBuildFile; fileRef = F7C0A00313149FAF00272F6A /* ClientPool.h */; };
 		F7AA214413149FAF00272F6A /* Config.h in Headers */ = {isa = PBXBuildFile; fileRef = F7AA212B13149FAF00272F6A /* Config.h */; };
 		F7AA214513149FAF00272F6A /* Dispatch.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA212C13149FAF00272F6A /* Dispatch.cpp */; };
 		F7AA214613149FAF00272F6A /* Dispatch.h in Headers */ = {isa = PBXBuildFile; fileRef = F7AA212D13149FAF00272F6A /* Dispatch.h */; };
@@ -37,8 +38,10 @@
 		F7AA214C13149FAF00272F6A /* Log.h in Headers */ = {isa = PBXBuildFile; fileRef = F7AA213313149FAF00272F6A /* Log.h */; };
 		F7AA214F13149FAF00272F6A /* Service.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA213613149FAF00272F6A /* Service.cpp */; };
 		1F75C848D4E793834A2F5220 /* Resolver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 189459C7825E1561F401E8F1 /* Resolver.cpp */; };
+		0FC5DDE120E2BD1E05BC4468 /* Prometheus.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 510324EE5321EADCF5CC1B9C /* Prometheus.cpp */; };
 		F7AA215013149FAF00272F6A /* Service.h in Headers */ = {isa = PBXBuildFile; fileRef = F7AA213713149FAF00272F6A /* Service.h */; };
 		1251728C91F1884CC929E1D3 /* Resolver.h in Headers */ = {isa = PBXBuildFile; fileRef = 1978AE8702A3FF95D7833A19 /* Resolver.h */; };
+		E77A9FA3A746B05B261F4B09 /* Prometheus.h in Headers */ = {isa = PBXBuildFile; fileRef = 1B87DDC0B12BCBBA5250F04D /* Prometheus.h */; };
 		F7AA215113149FAF00272F6A /* SMTPClient.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA213813149FAF00272F6A /* SMTPClient.cpp */; };
 		F7AA215213149FAF00272F6A /* SMTPClient.h in Headers */ = {isa = PBXBuildFile; fileRef = F7AA213913149FAF00272F6A /* SMTPClient.h */; };
 		F7AA215313149FAF00272F6A /* Socket.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F7AA213A13149FAF00272F6A /* Socket.cpp */; };
@@ -203,6 +206,7 @@
 		90F85B19308581D300281C4E /* ResourcePool.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ResourcePool.h; sourceTree = "<group>"; };
 		F7AA211913149F2C00272F6A /* Blister.dylib */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.dylib"; includeInIndex = 0; path = Blister.dylib; sourceTree = BUILT_PRODUCTS_DIR; };
 		F7AA212A13149FAF00272F6A /* Config.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Config.cpp; path = ../lib/Config.cpp; sourceTree = "<group>"; };
+		F7C0A00313149FAF00272F6A /* ClientPool.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = ClientPool.h; path = ../lib/ClientPool.h; sourceTree = "<group>"; };
 		F7AA212B13149FAF00272F6A /* Config.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Config.h; path = ../lib/Config.h; sourceTree = "<group>"; };
 		F7AA212C13149FAF00272F6A /* Dispatch.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Dispatch.cpp; path = ../lib/Dispatch.cpp; sourceTree = "<group>"; };
 		F7AA212D13149FAF00272F6A /* Dispatch.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Dispatch.h; path = ../lib/Dispatch.h; sourceTree = "<group>"; };
@@ -214,8 +218,10 @@
 		F7AA213313149FAF00272F6A /* Log.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Log.h; path = ../lib/Log.h; sourceTree = "<group>"; };
 		F7AA213613149FAF00272F6A /* Service.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Service.cpp; path = ../lib/Service.cpp; sourceTree = "<group>"; };
 		189459C7825E1561F401E8F1 /* Resolver.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Resolver.cpp; path = ../lib/Resolver.cpp; sourceTree = "<group>"; };
+		510324EE5321EADCF5CC1B9C /* Prometheus.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Prometheus.cpp; path = ../lib/Prometheus.cpp; sourceTree = "<group>"; };
 		F7AA213713149FAF00272F6A /* Service.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Service.h; path = ../lib/Service.h; sourceTree = "<group>"; };
 		1978AE8702A3FF95D7833A19 /* Resolver.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Resolver.h; path = ../lib/Resolver.h; sourceTree = "<group>"; };
+		1B87DDC0B12BCBBA5250F04D /* Prometheus.h */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.h; fileEncoding = 4; name = Prometheus.h; path = ../lib/Prometheus.h; sourceTree = "<group>"; };
 		F7AA213813149FAF00272F6A /* SMTPClient.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = SMTPClient.cpp; path = ../lib/SMTPClient.cpp; sourceTree = "<group>"; };
 		F7AA213913149FAF00272F6A /* SMTPClient.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = SMTPClient.h; path = ../lib/SMTPClient.h; sourceTree = "<group>"; };
 		F7AA213A13149FAF00272F6A /* Socket.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; name = Socket.cpp; path = ../lib/Socket.cpp; sourceTree = "<group>"; };
@@ -354,6 +360,7 @@
 			isa = PBXGroup;
 			children = (
 				F7AA212A13149FAF00272F6A /* Config.cpp */,
+				F7C0A00313149FAF00272F6A /* ClientPool.h */,
 				F7AA212B13149FAF00272F6A /* Config.h */,
 				F7AA212C13149FAF00272F6A /* Dispatch.cpp */,
 				F7AA212D13149FAF00272F6A /* Dispatch.h */,
@@ -369,8 +376,10 @@
 				3D9D0213919C9B6C50D86D97 /* MPHTTPServer.h */,
 				F7AA213613149FAF00272F6A /* Service.cpp */,
 				189459C7825E1561F401E8F1 /* Resolver.cpp */,
+				510324EE5321EADCF5CC1B9C /* Prometheus.cpp */,
 				F7AA213713149FAF00272F6A /* Service.h */,
 				1978AE8702A3FF95D7833A19 /* Resolver.h */,
+				1B87DDC0B12BCBBA5250F04D /* Prometheus.h */,
 				F7AA213813149FAF00272F6A /* SMTPClient.cpp */,
 				F7AA213913149FAF00272F6A /* SMTPClient.h */,
 				F7AA213A13149FAF00272F6A /* Socket.cpp */,
@@ -413,6 +422,7 @@
 		F7AA211713149F2C00272F6A /* Headers */ = {
 			isa = PBXHeadersBuildPhase;
 			files = (
+				F7C0A00413149FAF00272F6A /* ClientPool.h in Headers */,
 				F7AA214413149FAF00272F6A /* Config.h in Headers */,
 				F7AA214613149FAF00272F6A /* Dispatch.h in Headers */,
 				F7AA214813149FAF00272F6A /* HTTPClient.h in Headers */,
@@ -420,6 +430,7 @@
 				F7AA214C13149FAF00272F6A /* Log.h in Headers */,
 				F7AA215013149FAF00272F6A /* Service.h in Headers */,
 				1251728C91F1884CC929E1D3 /* Resolver.h in Headers */,
+				E77A9FA3A746B05B261F4B09 /* Prometheus.h in Headers */,
 				F7AA215213149FAF00272F6A /* SMTPClient.h in Headers */,
 				F7AA215413149FAF00272F6A /* Socket.h in Headers */,
 				F7AA215513149FAF00272F6A /* stdapi.h in Headers */,
@@ -745,6 +756,7 @@
 				F7AA214B13149FAF00272F6A /* Log.cpp in Sources */,
 				F7AA214F13149FAF00272F6A /* Service.cpp in Sources */,
 				1F75C848D4E793834A2F5220 /* Resolver.cpp in Sources */,
+				0FC5DDE120E2BD1E05BC4468 /* Prometheus.cpp in Sources */,
 				F7AA215113149FAF00272F6A /* SMTPClient.cpp in Sources */,
 				F7AA215313149FAF00272F6A /* Socket.cpp in Sources */,
 				F7AA215713149FAF00272F6A /* Thread.cpp in Sources */,

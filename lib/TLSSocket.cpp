@@ -1036,6 +1036,11 @@ private:
     // a read blocked mid-record so buffered bytes can't complete one yet
     static constexpr uint Partial = 0x100;
 
+    // ERR_clear_error() frees every slot, but the queue is usually empty
+    static __forceinline void clearerrors(void) {
+	if (UNLIKELY(ERR_peek_error()))
+	    ERR_clear_error();
+    }
     long fail(const Socket &s, int ret, Op op);
     __attribute__((noinline)) ssize_t gather(const Socket &s, const iovec *iov,
 	int count);
@@ -1084,7 +1089,7 @@ long TLSLayer::fail(const Socket &s, int ret, Op op) {
 long TLSLayer::handshake(const Socket &s) {
     int ret;
 
-    ERR_clear_error();
+    clearerrors();
     if ((ret = SSL_do_handshake(ssl)) == 1) {
 	flags = 0;
 	ktlsrx = BIO_ctrl(SSL_get_rbio(ssl), BIO_CTRL_GET_KTLS_RECV, 0,
@@ -1111,7 +1116,7 @@ long TLSLayer::onread(BIO *b, int op, const char *, size_t len, int, long,
 ssize_t TLSLayer::read(const Socket &s, void *buf, ulong len) {
     size_t in;
 
-    ERR_clear_error();
+    clearerrors();
     if (LIKELY(SSL_read_ex(ssl, buf, len, &in))) {
 	flags &= ~(ReadWrites | Partial);
 	return (ssize_t)in;
@@ -1122,7 +1127,7 @@ ssize_t TLSLayer::read(const Socket &s, void *buf, ulong len) {
 long TLSLayer::send(const Socket &s, const void *buf, ulong len) {
     size_t out;
 
-    ERR_clear_error();
+    clearerrors();
     if (LIKELY(SSL_write_ex(ssl, buf, len, &out))) {
 	flags &= ~WriteReads;
 	return (long)out;
@@ -1344,8 +1349,10 @@ static SSL_CTX *newctx(const Config &cfg, const tchar *sect, bool server,
     SSL_CTX_set_options(ctx.get(), SSL_OP_ALL | SSL_OP_IGNORE_UNEXPECTED_EOF |
 	SSL_OP_NO_RENEGOTIATION | (cfg.get(T("tls.ktls"), false, sect) ?
 	SSL_OP_ENABLE_KTLS : 0) | cfg.get(T("tls.options"), (uint64_t)0, sect));
+    // idle servers free buffers; busy pooled clients avoid malloc per record
     SSL_CTX_set_mode(ctx.get(), SSL_MODE_ENABLE_PARTIAL_WRITE |
-	SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS);
+	SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | (server ?
+	SSL_MODE_RELEASE_BUFFERS : 0));
     // fewer recvs: polls check SSL_has_pending for buffered records
     SSL_CTX_set_read_ahead(ctx.get(), 1);
     SSL_CTX_set_default_read_buffer_len(ctx.get(), size_t{64} * 1024);
@@ -1655,7 +1662,7 @@ template<class B>
 bool SMTPTLSClientT<B>::greet(bool lmtp, const tchar *domain) {
     if (!(lmtp ? B::lhlo(domain) : B::ehlo(domain)))
 	return false;
-    if (!upgrade || secure())
+    if (!upgrading() || secure())
 	return true;
     if (!this->exts_find(T("STARTTLS"))) {
 	this->sts = T("000 STARTTLS not offered");

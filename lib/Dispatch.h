@@ -170,6 +170,7 @@ private:
     friend class DispatchObj;
     void addReady(DispatchObj &obj, dspcb_t cb, bool hipri, DispatchMsg reason);
     void adopt(DispatchObj &obj);
+    void call(DispatchObj &obj, dspcb_t cb);
     void cancelReady(DispatchObj &ob, bool del = false);
     void disown(DispatchObj &obj);
     bool enqueue(DispatchObj &obj, bool hipri);
@@ -202,7 +203,9 @@ private:
     void reclaim(void);
     void reset(void) const;
     int run(void);
-    void wake(uint cnt = 1);
+    uint unstall(msec_t now, uint msec);
+    // force skips the awake worker cap
+    void wake(uint cnt = 1, bool force = false);
     void wakeup(ulong msec);
     bool worker(void) {
 	Thread *t;
@@ -254,6 +257,8 @@ private:
     // poller written state kept off the olock and rlist lines
     atomic<msec_t> cache = 0;
     atomic_bool polling = false;
+    // last wake past the cap; 0 when no capped work waits
+    atomic<msec_t> stalled = 0;
     atomic_bool zpending = false;
     msec_t due;
 #ifdef DSP_WIN32_ASYNC
@@ -290,6 +295,8 @@ public:
     bool grouped(const DispatchObj &obj) const {
 	return group && obj.group == group;
     }
+    // run on this thread if it and its group are idle, else ready it
+    void call(DispatchObjCB cb) { dspr.call(*this, cb); }
     // hand ownership to the dispatcher which erases it at shutdown
     void detach(void) { dspr.adopt(*this); }
     void ready(DispatchObjCB cb = nullptr, bool hipri = false,

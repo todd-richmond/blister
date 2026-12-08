@@ -346,7 +346,7 @@ bool FakeDNS::handle(const uchar *p, uint n, bool tcp,
 	rr(an, 1, 60, {192, 0, 2, 3}, nm[0] == 'c' ? "a.test" : "x.test");
 	ancount = nm[0] == 'c' ? 2 : 1;
     } else if (nm.starts_with("flip") || nm == "pre.test" ||
-	nm == "idle.test") {
+	nm == "once.test") {
 	rr(an, 1, nm[0] == 'f' ? 1 : 2, v4);
 	ancount = 1;
     } else if (q.type == 15 && (nm == "mx.test" || nm == "nullmx.test")) {
@@ -698,6 +698,15 @@ static void test_basic(void) {
     expect(timed(T("dns::query(127.0.0.1)")));
 }
 
+static msec_t t0;
+
+static void until(msec_t ms) {
+    const msec_t n = mticks() - t0;
+
+    if (n < ms)
+	msleep((ulong)(ms - n));
+}
+
 static void test_cache(FakeDNS &dns) {
     constexpr uint N = 8;
     vector<Waiter *> ws;
@@ -727,19 +736,13 @@ static void test_cache(FakeDNS &dns) {
     expect(ask("fail.test").rcode() == 2);
     expect(ask("fail.test").rcode() == 2);
     expect(dns.count("fail.test", false) == 2);
-    expect(ask("nxshort.test").rcode() == 3);
-    expect(ask("nxshort.test").rcode() == 3);
-    expect(dns.count("nxshort.test", false) == 1);
-    this_thread::sleep_for(chrono::milliseconds(1300));
-    expect(ask("nxshort.test").rcode() == 3);
-    expect(dns.count("nxshort.test", false) == 2);
 }
 
 // cache hits count against the server whose answer was stored
 static void test_stats(void) {
     static constexpr string_view sample =
 	R"(dns_forward_cache_hits_total{resolver="test",to="127.0.0.1:)";
-    PrometheusWriter w("text/plain");
+    PrometheusWriter w(nullptr);
     size_t at;
     string prom;
 
@@ -757,7 +760,7 @@ static void test_ttl(FakeDNS &dns, Resolver &plain) {
 	expect(a_ip(ask(nm)) == "192.0.2.1");
 	expect(dns.count(nm, false) == 2);
     }
-    // cached over a second ago so hits count the TTLs down
+    until(1300);			// cached over a second ago: hits count down
     ResolverResponse r(ask("a.test"));
 
     expect(dns.count("a.test", false, 1) == 1);
@@ -976,34 +979,28 @@ static void test_case(FakeDNS &dns) {
 static void test_stale(FakeDNS &dns, Resolver &rc) {
     ResolverResponse r;
 
-    expect(a_ip(ask("flip.test")) == "192.0.2.1");
-    expect(a_ip(ask("flip2.test", DNSType::A, DNSMode::UDP, false, &rc)) ==
-	"192.0.2.1");
-    for (uint i = 0; i < 4; ++i)		// with the next: prefetchhits
-	expect(a_ip(ask("pre.test")) == "192.0.2.1");
-    expect(a_ip(ask("idle.test")) == "192.0.2.1");
-    this_thread::sleep_for(chrono::milliseconds(1100));
+    until(1100);
     r = ask("flip.test");
     expect(a_ip(r) == "192.0.2.1" && r.answers().begin()->ttl == 30);
     expect(a_ip(ask("flip.test")) == "192.0.2.1");
     expect(dns.count("flip.test", false) == 2);
     expect(ask("flip2.test", DNSType::A, DNSMode::UDP, false, &rc).rcode() ==
 	2);					// servestale=false
-    this_thread::sleep_for(chrono::milliseconds(750));
+    expect(ask("nxshort.test").rcode() == 3);
+    expect(dns.count("nxshort.test", false) == 2);
+    until(1900);				// last 10% of the 2s TTL
     expect(a_ip(ask("pre.test")) == "192.0.2.1");
-    expect(a_ip(ask("idle.test")) == "192.0.2.1");
-    this_thread::sleep_for(chrono::milliseconds(300));
-    expect(dns.count("idle.test", false) == 1);	// one hit: no prefetch
-    expect(a_ip(ask("pre.test")) == "192.0.2.1");
+    expect(a_ip(ask("once.test")) == "192.0.2.1");
+    until(2000);
+    expect(dns.count("once.test", false) == 1);	// one hit: no prefetch
     expect(dns.count("pre.test", false) == 2);
+    expect(a_ip(ask("pre.test")) == "192.0.2.1");
 }
 
 // a changed hosts file applies on the reload timer without refresh()
-static void test_reload(const tstring &hosts) {
+static void test_reload(void) {
     vector<tstring> ips;
 
-    ofstream(hosts.c_str(), ios::app) << "192.0.2.77 reload.test\n";
-    this_thread::sleep_for(chrono::milliseconds(1500));
     expect(lookup("reload.test", ips) == 0 && ips.size() == 1 &&
 	ips[0] == T("192.0.2.77"));
 }
@@ -1031,36 +1028,53 @@ static void test_resolvconf(FakeDNS &dns, Resolver &rc) {
 }
 
 // corrupt replies must complete without crashing or reading out of bounds
-static void test_corrupt(void) {
-    static constexpr uint N = 1500;
-    Resolver::Addr &ra = keep<Resolver::Addr>(*res);
+static constexpr uint CORRUPT = 1500;
+
+static void corrupt_pass(void) {
     string dom;
 
-    for (uint pass = 0; pass < 2; ++pass) {
-	if (pass)
-	    this_thread::sleep_for(chrono::milliseconds(1100));	// cache ages
-	for (uint i = 0; i < N; ++i) {
-	    const string name = format("{}.corrupt.test", i);
-	    const ResolverResponse r = ask(name.c_str(), i % 3 ? DNSType::A :
-		DNSType::AAAA, i % 5 ? DNSMode::UDP : DNSMode::TCP, true);
+    for (uint i = 0; i < CORRUPT; ++i) {
+	const string name = format("{}.corrupt.test", i);
+	const ResolverResponse r = ask(name.c_str(), i % 3 ? DNSType::A :
+	    DNSType::AAAA, i % 5 ? DNSMode::UDP : DNSMode::TCP, true);
 
-	    for (const auto &records : {r.answers(), r.authority()}) {
-		for (const auto &rr : records) {
-		    const uchar *p = rr.rdata.data();
-		    uint len = (uint)rr.rdata.size();
+	for (const auto &records : {r.answers(), r.authority()}) {
+	    for (const auto &rr : records) {
+		const uchar *p = rr.rdata.data();
+		uint len = (uint)rr.rdata.size();
 
-		    (void)r.dn_expand(p, len, dom);
-		}
+		(void)r.dn_expand(p, len, dom);
 	    }
-	    expect(r.qend() <= r.getLen() && r.rcode_str());
 	}
+	expect(r.qend() <= r.getLen() && r.rcode_str());
     }
+}
+
+static void test_corrupt(void) {
+    Resolver::Addr &ra = keep<Resolver::Addr>(*res);
+
+    corrupt_pass();
     for (uint i = 0; i < 200; ++i) {
 	Waiter &w = keep<Waiter>(*dsp);
 
-	ra.lookup({ w, Waiter::done }, format("{}.corrupt.test", N + i), 80);
+	ra.lookup({ w, Waiter::done }, format("{}.corrupt.test", CORRUPT + i),
+	    80);
 	expect(w.wait());
     }
+}
+
+// start every timed scenario so they all wait on one clock
+static void test_prime(FakeDNS &dns, Resolver &rc) {
+    expect(ask("nxshort.test").rcode() == 3);
+    expect(ask("nxshort.test").rcode() == 3);
+    expect(dns.count("nxshort.test", false) == 1);
+    expect(a_ip(ask("flip.test")) == "192.0.2.1");
+    expect(a_ip(ask("flip2.test", DNSType::A, DNSMode::UDP, false, &rc)) ==
+	"192.0.2.1");
+    expect(a_ip(ask("once.test")) == "192.0.2.1");
+    for (uint i = 0; i < 5; ++i)		// with the next: prefetchhits
+	expect(a_ip(ask("pre.test")) == "192.0.2.1");
+    t0 = mticks();
 }
 
 static int unit(void) {
@@ -1115,11 +1129,14 @@ static int unit(void) {
     test_domains();
     test_packets();
     test_basic();
+    test_prime(dns, rc);
     test_cache(dns);
     test_stats();
-    test_ttl(dns, plain);
     test_network(dns);
     test_edns(dns, plain);
+    ofstream(hosts.c_str(), ios::app) << "192.0.2.77 reload.test\n";
+    corrupt_pass();			// both after edns: a reload resets it
+    test_ttl(dns, plain);
     test_ids(dns);
     test_case(dns);
     test_addr();
@@ -1127,7 +1144,7 @@ static int unit(void) {
     test_mxptr();
     test_resolvconf(dns, rc);
     test_stale(dns, rc);
-    test_reload(hosts);
+    test_reload();
     test_corrupt();
     d.stop();
     kept.clear();

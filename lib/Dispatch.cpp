@@ -66,6 +66,8 @@ static constexpr uint MAX_EVENTS = 128;
 static constexpr uint MAX_WAIT_TIME = 1 * 60 * 1000;
 static constexpr uint MAX_IDLE_TIMER = 10 * 1000;
 static constexpr uint MIN_IDLE_TIMER = 1 * 1000;
+// minimum time between workers woken past the cap
+static constexpr uint STALL_TIME = 2;
 static constexpr uint POLL_RETRY_TIME = 100;
 
 static constexpr dspflag_t DSP_IO = DSP_Acceptable | DSP_Readable |
@@ -272,7 +274,8 @@ int Dispatcher::run() {
 	dspsema4_t::WaitResult r;
 
 	if (workers < Processor::count()) {
-#ifdef THREAD_PAUSE                     // enqueue then spin before parking
+// libstdc++ semaphores spin before parking
+#if defined(THREAD_PAUSE) && !defined(__GLIBCXX__)
 	    if (scanning.load(memory_order_acquire) == 0)
 		r = sema4.wait(INFINITE, 1024, pending);
 	    else
@@ -331,6 +334,8 @@ int Dispatcher::onStart() {
 	    break;
 	}
 	tlock.unlock();
+	if (UNLIKELY(stalled.load(memory_order_relaxed)))
+	    wakeup(unstall(mticks(), STALL_TIME));
 	GetMessage(&msg, wnd, 0, 0);
 	polling.store(false, memory_order_release);
 	if (shutdown)
@@ -554,6 +559,8 @@ int Dispatcher::onStart() {
 	    msec = 0;
 #endif
 	tlock.unlock();
+	if (UNLIKELY(stalled.load(memory_order_relaxed)))
+	    msec = unstall(now, msec);
 	cache.store(0, memory_order_relaxed);
 #ifdef DSP_POLL
 	slock.lock();
@@ -1560,8 +1567,63 @@ void Dispatcher::ready(DispatchObj &obj, bool hipri) {
 	wake();
 }
 
+void Dispatcher::call(DispatchObj &obj, dspcb_t cb) {
+    DispatchObj::Group *group = obj.group;
+    bool queued = false;
+
+    olock.lock();
+    obj.dcb = cb;
+    if (!(obj.flags & DSP_ReadyAll))
+	obj.msg = DispatchNone;
+    if (UNLIKELY(shutdown.load(memory_order_relaxed)) || (obj.flags &
+	(DSP_Active | DSP_ReadyAll | DSP_Freed)) || (group && group->active)) {
+	ready(obj);
+	return;
+    }
+    if (group)
+	group->active = true;
+    obj.flags |= DSP_Active;
+    olock.unlock();
+    obj.dcb(&obj);
+    olock.lock();
+    obj.flags &= ~DSP_Active;
+    // exec() reaps or reruns obj and the group's next member
+    if ((group = obj.group) != nullptr) {
+	group->active = false;
+	if (group->glist) {
+	    DispatchObj *next = group->glist.pop_front();
+
+	    if (!(next->flags & DSP_Freed))
+		next->flags = (next->flags & ~DSP_ReadyGroup) | DSP_Ready;
+	    rlist.push_back(*next);
+	    queued = true;
+	}
+    }
+    if (obj.flags & (DSP_Ready | DSP_Freed)) {
+	rlist.push_back(obj);
+	queued = true;
+    }
+    olock.unlock();
+    if (queued)
+	wake();
+}
+
+// wake one worker past the cap per STALL_TIME while ready work waits so
+// long callbacks cannot starve it
+uint Dispatcher::unstall(msec_t now, uint msec) {
+    const msec_t st = stalled.load(memory_order_relaxed);
+
+    if (!st)
+	return msec;
+    if (now < st + STALL_TIME)
+	return (min)(msec, (uint)(st + STALL_TIME - now));
+    stalled.store(!rlist.empty() ? now : 0, memory_order_relaxed);
+    wake(1, true);
+    return (min)(msec, STALL_TIME);
+}
+
 // start or signal workers for cnt newly ready objects, called unlocked
-void Dispatcher::wake(uint cnt) {
+void Dispatcher::wake(uint cnt, bool force) {
     uint maxwake = (cnt + 1) / 2;
     uint rsz;
     uint_fast32_t s;
@@ -1583,6 +1645,22 @@ void Dispatcher::wake(uint cnt) {
     rsz = rlist.size();
     while (cnt && rsz > s) {
 	uint n = (min)({cnt, maxwake, (uint)(rsz - s)});
+	// a few more awake workers than CPUs cover I/O without olock thrashing
+	static const uint cap = Processor::count() * 3 / 2;
+	const uint w = (uint)workers.load(memory_order_relaxed);
+	const uint parked = sema4.waiting();
+	const uint awake = w > parked ? w - parked : 0;
+
+	if (!force && awake >= cap) {
+	    msec_t z = 0;
+
+	    // 1 lets the poller wake one past the cap at once
+	    if (stalled.compare_exchange_strong(z, 1, memory_order_relaxed))
+		wakeup(0);
+	    return;
+	}
+	if (!force)
+	    n = (min)(n, cap - awake);
 
 	if (scanning.compare_exchange_weak(s, s + n, memory_order_acquire,
 	    memory_order_relaxed)) {

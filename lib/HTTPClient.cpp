@@ -280,9 +280,17 @@ string HTTPResponse::hosthdr(const tstring &name, const URL &url) {
     return host;
 }
 
+string HTTPResponse::metrichost(const Sockaddr &sa) {
+    const tstring &req = sa.requestedhost();
+
+    if (const char *path = sa.path(); path && req.empty())
+	return path;
+    return tstringtoastring(req.empty() ? sa.ipstr() : req);
+}
+
 // RFC 9112 9.3.1: only idempotent requests may be retried after being sent
-HTTPResponse::Method HTTPResponse::classify(const tchar *op) {
-    static constexpr pair<const tchar *, Method> ops[] = {
+HTTPResponse::Method HTTPResponse::classify(tstring_view op) {
+    static constexpr pair<tstring_view, Method> ops[] = {
 	{T("GET"), {.idem = true}}, {T("POST"), {.length = true}},
 	{T("HEAD"), {.head = true, .idem = true}},
 	{T("PUT"), {.idem = true, .length = true}},
@@ -291,18 +299,35 @@ HTTPResponse::Method HTTPResponse::classify(const tchar *op) {
     };
 
     for (const auto &[name, m] : ops) {
-	if (!tstrcmp(op, name))
+	if (op == name)
 	    return m;
     }
     return {};
 }
 
+void HTTPResponse::timingkey(tstring &out, string_view verb, tstring_view id) {
+    static constexpr tstring_view pfx = T("http::");
+
+    out.resize_and_overwrite(pfx.size() + verb.size() + (id.empty() ? 0 :
+	id.size() + 2), [&](tchar *p, size_t n) {
+	p = ranges::copy(pfx, p).out;
+	for (const char c : verb)		// methods are ASCII
+	    *p++ = (tchar)(c >= 'A' && c <= 'Z' ? c | 0x20 : c);
+	if (!id.empty()) {
+	    *p++ = '(';
+	    p = ranges::copy(id, p).out;
+	    *p = ')';
+	}
+	return n;
+    });
+}
+
 // append small body, zeroing datasz, since a copy is faster than a second iovec
-bool HTTPResponse::buildreq(string &out, const tchar *op, const tchar *path,
+bool HTTPResponse::buildreq(string &out, tstring_view op, const tchar *path,
     string_view host, bool keep, bool length, const void *data,
     ulong &datasz) {
     const tstring_view hdrs(hstrm.str(), (size_t)hstrm.size());
-    const tstring_view method(op), target(path);
+    const tstring_view target(path);
     auto bad = [](tstring_view v) {
 	static constexpr size_t block = 64;
 	size_t i = 0;
@@ -355,7 +380,7 @@ bool HTTPResponse::buildreq(string &out, const tchar *op, const tchar *path,
 	return false;
     };
 
-    const bool invalid = hdrbad || bad(method) || bad(target) ||
+    const bool invalid = hdrbad || bad(op) || bad(target) ||
 	badhdrs(hdrs) || ranges::any_of(host, [](char c) {
 	return (uchar)c <= ' ' || c == 0x7f;
     });
@@ -368,47 +393,60 @@ bool HTTPResponse::buildreq(string &out, const tchar *op, const tchar *path,
     }
 
 #ifdef UNICODE
-    const string wireop = wchartoastring(method), wirepath =
+    const string wireop = wchartoastring(op), wirepath =
 	wchartoastring(target), wirehdrs = wchartoastring(hdrs);
 #else
-    const string_view wireop = method, wirepath = target, wirehdrs = hdrs;
+    const string_view wireop = op, wirepath = target, wirehdrs = hdrs;
 #endif
-    const bool defhost = !hashost(hdrs);
-    const size_t need = 128 + wireop.size() + wirepath.size() + wirehdrs.size() +
-	(defhost ? host.size() : 0);
+    static constexpr string_view chunkhdr = "Transfer-Encoding: chunked\r\n",
+	closehdr = "Connection: close\r\n", crlf = "\r\n",
+	hosthdr = "Host: ", lenhdr = "Content-Length: ",
+	version = " HTTP/1.1\r\n";
+    const bool chunked = datasz == Unknown, defhost = !hashost(hdrs);
+    char lenbuf[24];
+    const string_view len(lenbuf, !chunked && (datasz || length) ?
+	(size_t)(to_chars(lenbuf, lenbuf + sizeof (lenbuf), datasz).ptr -
+	lenbuf) : 0);
+    const size_t need = wireop.size() + 1 + wirepath.size() + version.size() +
+	(defhost ? hosthdr.size() + host.size() + crlf.size() : 0) +
+	(chunked ? chunkhdr.size() : 0) + (len.empty() ? 0 : lenhdr.size() +
+	len.size() + crlf.size()) + (keep ? 0 : closehdr.size()) +
+	wirehdrs.size() + crlf.size();
+    const bool copy = data && datasz && !chunked && need <= MaxCopy &&
+	datasz <= MaxCopy - need;
 
-    out.clear();
-    out.reserve(need + (data && need <= MaxCopy && datasz <= MaxCopy - need ?
-	datasz : 0));
-    out += wireop;
-    out += ' ';
-    out += wirepath;
-    out += " HTTP/1.1\r\n";
-    if (defhost) {
-	out += "Host: ";
-	out += host;
-	out += "\r\n";
-    }
-    if (datasz == Unknown) {
-	out += "Transfer-Encoding: chunked\r\n";
-	datasz = 0;
-    } else if (datasz || length) {
-	char buf[24];
+    // one pass: no per-piece append capacity checks
+    out.resize_and_overwrite(need + (copy ? datasz : 0), [&](char *p,
+	size_t n) {
+	auto put = [&p](string_view v) { p = ranges::copy(v, p).out; };
 
-	out += "Content-Length: ";
-	out.append(buf, to_chars(buf, buf + sizeof (buf), datasz).ptr);
-	out += "\r\n";
-    }
-    if (!keep)				// HTTP/1.1 keeps alive by default
-	out += "Connection: close\r\n";
-    out += wirehdrs;
-    out += "\r\n";
+	put(wireop);
+	*p++ = ' ';
+	put(wirepath);
+	put(version);
+	if (defhost) {
+	    put(hosthdr);
+	    put(host);
+	    put(crlf);
+	}
+	if (chunked) {
+	    put(chunkhdr);
+	} else if (!len.empty()) {
+	    put(lenhdr);
+	    put(len);
+	    put(crlf);
+	}
+	if (!keep)			// HTTP/1.1 keeps alive by default
+	    put(closehdr);
+	put(wirehdrs);
+	put(crlf);
+	if (copy)
+	    put(string_view((const char *)data, datasz));
+	return n;
+    });
     hstrm.reset();
-    if (data && datasz && out.size() <= MaxCopy &&
-	datasz <= MaxCopy - out.size()) {
-	out.append((const char *)data, datasz);
+    if (chunked || copy)
 	datasz = 0;
-    }
     return true;
 }
 
@@ -776,8 +814,7 @@ bool HTTPClient::connect(Socket &s, bool keepalive) {
     if (!s.open() || !s.peername(sa))
 	return false;
     ka = keepalive;
-    addr = sa;
-    hostval = hosthdr(addr);
+    setpeer(sa);
     shared = true;
     sock = s;
     setup();
@@ -788,36 +825,49 @@ bool HTTPClient::connect(Socket &s, bool keepalive) {
 
 bool HTTPClient::connect(const Sockaddr &sa, bool keepalive, uint to) {
     const bool same = sa == addr && sa.requestedhost() == addr.requestedhost();
+    timing_t begin;
+    bool ok;
 
     ka = keepalive;
     cto = to;
     if (same && sock.open())
 	return true;
-    if (!same || hostval.empty()) {
-	addr = sa;
-	hostval = hosthdr(addr);
-    }
+    if (!same || hostval.empty())
+	setpeer(sa);
     if (shared) {
 	sock = SOCK_INVALID;
 	shared = false;
     } else {
 	sock.close();
     }
-    if (sock.connect(addr, to)) {
+    begin = Timing::now();
+    if ((ok = sock.connect(addr, to)) == true) {
 	setup();
-	if (onconnect()) {
-	    dlogd(Log::mod(T("http")), Log::cmd(T("connect")),
-		Log::kv(T("addr"), addr.ipstr()));
-	    return true;
-	}
-	sockerr = sock.err() ? sock.err() : EPROTO;
+	if (!(ok = onconnect()))
+	    sockerr = sock.err() ? sock.err() : EPROTO;
     } else {
 	sockerr = sock.err();
+    }
+    dtiming.record(ckey, begin);	// with any TLS handshake
+    if (ok) {
+	dlogd(Log::mod(T("http")), Log::cmd(T("connect")),
+	    Log::kv(T("addr"), addr.ipstr()));
+	return true;
     }
     dlogi(Log::mod(T("http")), Log::cmd(T("connect")), Log::kv(T("addr"),
 	addr.str()), Log::error(sock.errstr()));
     close();
     return false;
+}
+
+void HTTPClient::setpeer(const Sockaddr &sa) {
+    const auto &host = sa.requestedhost();
+
+    if (host != addr.requestedhost() || (host.empty() ? sa != addr :
+	sa.port() != addr.port()))
+	own.clear();
+    addr = sa;
+    hostval = hosthdr(addr);
 }
 
 HTTPClient::Step HTTPClient::receive(bool head, bool &keep) {
@@ -832,9 +882,13 @@ HTTPClient::Step HTTPClient::receive(bool head, bool &keep) {
     return s;
 }
 
-bool HTTPClient::send(const tchar *op, const tchar *path, const void *data,
+bool HTTPClient::send(tstring_view op, const tchar *path, const void *data,
     ulong datasz, const msghdr *msgh) {
     const Method m = classify(op);
+    const ulong bodysz = datasz;
+    ullong sentbody = 0;
+    const timing_t issued = Timing::now();
+    timing_t begin = 0;
     bool keep = false;
     bool ret = false;
 
@@ -850,6 +904,9 @@ bool HTTPClient::send(const tchar *op, const tchar *path, const void *data,
 	sockerr = EOVERFLOW;
 	return false;
     }
+    const size_t headersz = req.size() -
+	(bodysz == Unknown ? 0 : bodysz - datasz);
+
     for (bool first = true; sock.open() || (!msgh && connect(addr, ka,
 	cto)); first = false) {
 	const bool retry = first && ka && !msgh;
@@ -859,6 +916,7 @@ bool HTTPClient::send(const tchar *op, const tchar *path, const void *data,
 	size_t off = 0;
 	bool sent = true;
 
+	begin = Timing::now();		// after any connect
 	if (msgh) {
 #ifdef _WIN32
 	    sent = false;
@@ -878,6 +936,7 @@ bool HTTPClient::send(const tchar *op, const tchar *path, const void *data,
 	}
 	if (sent)
 	    sent = transmit(data, datasz, off);
+	sentbody += off - min(off, headersz);
 	if (sent) {
 	    const Step step = receive(head, keep);
 
@@ -895,6 +954,7 @@ bool HTTPClient::send(const tchar *op, const tchar *path, const void *data,
 	if (again) {
 	    dlogd(Log::mod(T("http")), Log::cmd(T("reconnect")),
 		Log::kv(T("addr"), addr.ipstr()));
+	    dtiming.add(rkey, 0);
 	    continue;
 	}
 	dlogn(Log::mod(T("http")), Log::cmd(T("disconnect")),
@@ -910,10 +970,11 @@ bool HTTPClient::send(const tchar *op, const tchar *path, const void *data,
 	sockerr = sock.err();
     if ((!keep && !msgh) || !ret)
 	close();
+    timed(begin, issued, sentbody);
     return ret;
 }
 
-bool HTTPClient::sendbegin(const tchar *op, const tchar *path) {
+bool HTTPClient::sendbegin(tstring_view op, const tchar *path) {
     ulong len = Unknown;
 
     if (streaming)
@@ -924,6 +985,8 @@ bool HTTPClient::sendbegin(const tchar *op, const tchar *path) {
 	return false;
     if (!sock.open() && !connect(addr, ka, cto))
 	return false;
+    vsent = 0;
+    vstart = Timing::now();
     streaming = parser.buf().write(req.data(), (streamsize)req.size()) ==
 	(streamsize)req.size();
     if (!streaming)
@@ -954,8 +1017,10 @@ bool HTTPClient::sendchunk(const iovec *iov, int cnt) {
 
 	ok = sb.write(iov[i].iov_base, n) == n;
     }
-    if (ok && sb.write("\r\n", 2) == 2 && !sb.sync())
+    if (ok && sb.write("\r\n", 2) == 2 && !sb.sync()) {
+	vsent += total;
 	return true;
+    }
     sendfail();
     return false;
 }
@@ -974,6 +1039,7 @@ void HTTPClient::sendfail(void) {
 	sts = 0;
     }
     sock.close();
+    timed(vstart, vstart, vsent);
 }
 
 bool HTTPClient::sendend(void) {
@@ -994,7 +1060,27 @@ bool HTTPClient::sendend(void) {
     } else {
 	sock.close();
     }
+    timed(vstart, vstart, vsent);
     return !sockerr;
+}
+
+void HTTPClient::metrics(PrometheusWriter &w) const {
+    const string host(metrichost(addr)), port(to_string((uint)addr.port()));
+
+    own.report(w, "http_client", {{"server_address", host},
+	{"server_port", port}});
+}
+
+void HTTPClient::timed(timing_t begin, timing_t start, ullong reqsz) {
+    timing_t now;
+
+    if (begin) {
+	timingkey(vkey, string_view(req).substr(0, req.find(' ')), tid);
+	now = dtiming.record(vkey, begin);
+    } else {
+	now = Timing::now();
+    }
+    sink->record(sockerr ? 0 : sts, now - start, reqsz, sockerr ? 0 : sz);
 }
 
 void HTTPClient::setup(void) {
@@ -1043,7 +1129,7 @@ void AsyncHTTPClient::Request::result_grow(DispatchCallback cb, char *, uint,
 }
 
 void AsyncHTTPClient::Request::send(DispatchCallback cb, AsyncHTTPClient &c,
-    const tchar *op, const tchar *path, const void *data, ulong len) {
+    tstring_view op, const tchar *path, const void *data, ulong len) {
     if (!setup(cb, c, op, path, data, len))
 	return;
     c.acquire();
@@ -1051,41 +1137,43 @@ void AsyncHTTPClient::Request::send(DispatchCallback cb, AsyncHTTPClient &c,
 }
 
 bool AsyncHTTPClient::Request::setup(DispatchCallback cb, AsyncHTTPClient &c,
-    const tchar *op, const tchar *path, const void *data, ulong len) {
+    tstring_view op, const tchar *path, const void *data, ulong len) {
+    if (prepare(cb, c, op, path, data, len))
+	return true;
+    cb.ready();
+    return false;
+}
+
+bool AsyncHTTPClient::Request::prepare(DispatchCallback cb, AsyncHTTPClient &c,
+    tstring_view op, const tchar *path, const void *data, ulong len) {
     const Method m = classify(op);
 
+    bodysz = datasz = len;
+    sentbody = 0;
     caller = cb;
     client = &c;
     datap = data;
-    datasz = len;
     attempts = 0;
     uncertain = false;
     written = 0;
     reset();
     if (!buildreq(req, op, path, c.host, true, m.length, data, datasz)) {
 	caller = {};
-	cb.ready();
 	return false;
     }
-    head = m.head;
+    headreq = m.head;
     idem = m.idem;
     return true;
 }
 
-AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, const Sockaddr &sa, Timing *tm):
-    addr(sa), host(HTTPResponse::hosthdr(sa)), intake(*new Intake(*s, *this)),
-    parser(*s), sock(*s), timing(tm) {
-    if (timing)
-	keys(addr.ipstr());
-}
+AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, const Sockaddr &sa): addr(sa),
+    host(HTTPResponse::hosthdr(sa)), intake(*new Intake(*s, *this)),
+    parser(*s), sock(*s) {}
 
-AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url,
-    Timing *tm): name(hostname(url)), host(HTTPResponse::hosthdr(name, url)),
-    intake(*new Intake(*s, *this)), parser(*s), port(url.port()), sock(*s),
-    timing(tm) {
+AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url):
+    name(hostname(url)), host(HTTPResponse::hosthdr(name, url)),
+    intake(*new Intake(*s, *this)), parser(*s), port(url.port()), sock(*s) {
     dns = make_unique<Resolver::Addr>(intake, r);
-    if (timing)
-	keys(name);
 }
 
 AsyncHTTPClient::Flow AsyncHTTPClient::bad(int err) {
@@ -1101,7 +1189,9 @@ AsyncHTTPClient::Flow AsyncHTTPClient::bad(int err) {
 }
 
 // the Request can be reused or destroyed as soon as it has been completed
-void AsyncHTTPClient::complete(Request &r, int err) {
+void AsyncHTTPClient::complete(Request &r, int err, timing_t now) {
+    sink->record(err ? 0 : r.sts, now - r.queued,
+	r.sentbody + r.bodyprogress(), err ? 0 : r.sz);
     release();
     r.sockerr = err;
     if (r.resend())
@@ -1126,9 +1216,7 @@ void AsyncHTTPClient::complete(Request &r, int err) {
 
 void AsyncHTTPClient::connect(void) {
     state = Connecting;
-    connects++;
-    if (timing)
-	cstart = Timing::now();
+    cstart = Timing::now();
     if (dns)
 	dns->lookup({ intake, Intake::resolved }, tstringtoastring(name), port);
     else
@@ -1140,8 +1228,6 @@ void AsyncHTTPClient::connected(void) {
 
     if (state != Connecting)
 	return;
-    if (timing)
-	timing->record(ckey, cstart);
     if (sock.reason() == DispatchTimeout) {
 	e = ETIMEDOUT;
     } else {
@@ -1166,6 +1252,7 @@ void AsyncHTTPClient::connected(void) {
 }
 
 void AsyncHTTPClient::dialfail(const tchar *cmd, int e, const tstring &why) {
+    cstart = dtiming.record(ckey, cstart);
     dlogi(Log::mod(T("http")), Log::cmd(cmd), Log::kv(T("addr"), addr.str()),
 	Log::error(why));
     if (dns && ++dialed < dns->addresses().size()) {
@@ -1187,13 +1274,8 @@ tstring AsyncHTTPClient::hostname(const URL &url) {
     return astringtotstring(Resolver::domain_to_ace(tstringtoastring(h)));
 }
 
-void AsyncHTTPClient::keys(const tstring &id) {
-    ckey = T("conn:") + id;
-    rkey = T("read:") + id;
-    wkey = T("write:") + id;
-}
-
 void AsyncHTTPClient::opened(void) {
+    dtiming.record(ckey, cstart);	// with any TLS handshake
     state = Open;
     parser.reset();
     dlogd(Log::mod(T("http")), Log::cmd(T("connect")), Log::kv(T("addr"),
@@ -1257,9 +1339,14 @@ void AsyncHTTPClient::down(int err, Down how) {
 	} else {
 	    if (retry)
 		++r->attempts;
+	    if (r->written) {
+		r->sentbody += r->bodyprogress();
+		r->start = Timing::now();
+		r->written = 0;
+	    }
 	    r->reset();
-	    r->written = 0;
 	    wq.push_back(r);
+	    dtiming.add(rkey, 0);
 	}
     }
     if (!wq.empty())
@@ -1269,22 +1356,28 @@ void AsyncHTTPClient::down(int err, Down how) {
 }
 
 void AsyncHTTPClient::drain(void) {
-    inlock.lock();
-    batch.swap(inbox);
-    inlock.unlock();
-    for (Request *r : batch)
+    Request *r = inbox.exchange(nullptr, memory_order_acquire);
+    Request *fifo = nullptr;
+    const bool added = r != nullptr;
+
+    while (r) {
+	Request *n = r->qnext;
+
+	r->qnext = fifo;
+	fifo = r;
+	r = n;
+    }
+    for (r = fifo; r; r = fifo) {
+	fifo = r->qnext;
 	enqueue(*r);
-    if (!batch.empty() && state == Open && !growing)
+    }
+    if (added && state == Open && !growing)
 	io(false);
-    batch.clear();
     if (!pending)
 	delete this;
 }
 
 void AsyncHTTPClient::enqueue(Request &r) {
-    requests++;
-    if (timing)
-	r.start = Timing::now();
     wq.push_back(&r);
     if (state == Closed)
 	connect();
@@ -1293,15 +1386,16 @@ void AsyncHTTPClient::enqueue(Request &r) {
 AsyncHTTPClient::Flow AsyncHTTPClient::finish(Request &r) {
     // an early reply leaves the rest of the body unsendable
     const bool keep = parser.keep() && !r.unsent();
+    timing_t now;
 
     rq.pop_front();
-    if (timing) {
-	const timing_t now = timing->record(rkey, r.start);
-
-	if (!rq.empty() && !rq.front()->unsent())
-	    rq.front()->start = now;
-    }
-    complete(r, 0);
+    Request::timingkey(vkey, string_view(r.req).substr(0, r.req.find(' ')),
+	tid);
+    // a pipelined request's round trip starts after the prior response
+    now = dtiming.record(vkey, r.start);
+    if (!rq.empty() && !rq.front()->unsent())
+	rq.front()->start = now;
+    complete(r, 0, now);
     if (keep)
 	return Flow::Ok;
     // the server will not answer any pipelined requests
@@ -1358,6 +1452,16 @@ void AsyncHTTPClient::io(bool event) {
 	sock.readable(IOSocket::onio, tmt);
 }
 
+void AsyncHTTPClient::metrics(PrometheusWriter &w) const {
+    const string saddr(name.empty() ? Request::metrichost(addr) :
+	tstringtoastring(name));
+    const string sport(to_string((uint)(name.empty() ? addr.port() :
+	port)));
+
+    own.report(w, "http_client", {{"server_address", saddr},
+	{"server_port", sport}});
+}
+
 AsyncHTTPClient::Flow AsyncHTTPClient::readall(void) {
     using enum Flow;
     Flow f;
@@ -1365,7 +1469,7 @@ AsyncHTTPClient::Flow AsyncHTTPClient::readall(void) {
     while (!rq.empty()) {
 	Request &r = *rq.front();
 
-	switch (parser.advance(r, r.head, [this, &r](ulong newcap) {
+	switch (parser.advance(r, r.headreq, [this, &r](ulong newcap) {
 	    return reserve(r, newcap); })) {
 	case Step::Done:
 	    if ((f = finish(r)) != Ok)
@@ -1405,32 +1509,23 @@ AsyncHTTPClient::Step AsyncHTTPClient::reserve(Request &r, ulong newcap) {
     return Proto;
 }
 
-void AsyncHTTPClient::status(tostream &out, uint indent) const {
-    const tstring pad(indent, T(' '));
-    static constexpr const tchar *names[] = {
-	T("Closed"), T("Connecting"), T("Open")
-    };
-
-    out << pad << T("<state>") << names[state.load()] << T("</state>\n") <<
-	pad << T("<pending>") << numPending() << T("</pending>\n") <<
-	pad << T("<requests>") << requests.load() << T("</requests>\n") <<
-	pad << T("<connects>") << connects.load() << T("</connects>\n");
-}
-
 void AsyncHTTPClient::submit(Request &r) {
-    bool wake;
+    Request *head;
 
+    r.queued = r.start = Timing::now();
     if (incaller.load(memory_order_relaxed) == r.caller.object() &&
 	inthread.load(memory_order_relaxed) == Thread::current()) {
 	enqueue(r);
 	return;
     }
-    inlock.lock();
-    wake = inbox.empty();
-    inbox.push_back(&r);
-    inlock.unlock();
-    if (wake)
-	intake.ready(Intake::drain);
+    head = inbox.load(memory_order_relaxed);
+    do {
+	r.qnext = head;
+    } while (!inbox.compare_exchange_weak(head, &r, memory_order_release,
+	memory_order_relaxed));
+    // an idle client writes on this thread, saving a worker handoff
+    if (!head)
+	intake.call(Intake::drain);
 }
 
 // a request joins rq once partly sent so an early reply, as to a refused
@@ -1510,9 +1605,9 @@ AsyncHTTPClient::Flow AsyncHTTPClient::writeall(void) {
 size_t AsyncHTTPClient::sent(Request &r, size_t n) {
     const ulong len = min((ulong)n, r.unsent());
 
+    if (!r.written && len)
+	r.start = dtiming.record(wkey, r.start);
     r.written += len;
-    if (!r.unsent() && timing)
-	r.start = timing->record(wkey, r.start);
     return n - len;
 }
 

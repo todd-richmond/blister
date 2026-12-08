@@ -6,7 +6,9 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
 
 - [Dispatch.h](Dispatch.h)
   - `Dispatcher` runs callbacks; `Dispatcher::stop()` requests shutdown in callbacks and waits externally.
-  - `DispatchObj` is the callback base; `DispatchCallback` holds the object and callback that async work readies when done; `DispatchTimer` adds deadlines.
+  - `DispatchObj` is the callback base (`call()` runs it on the calling thread when it and its group are idle, else readies it).
+  - `DispatchCallback` holds the object and callback that async work readies when done.
+  - `DispatchTimer` adds deadlines.
   - `DispatchSocket` registers sockets (remove with `erase()`); `DispatchIOSocket` waits for readiness.
   - `DispatchClientSocket` connects; `DispatchServerSocket` serves peers; `DispatchListenSocket` accepts; `SimpleDispatchListenSocket` constructs handlers.
   - `AsyncCondvar` and `AsyncCondvar::Waiter` wait via callbacks.
@@ -27,13 +29,22 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
 ## HTTP, mail, and TLS
 
 - [HTTPClient.h](HTTPClient.h)
-  - `URL` parses and escapes URLs; `HTTPResponse` exposes results; `HTTPHeaders` and `HTTPParser` are internal.
-  - `HTTPClient` blocks; `AsyncHTTPClient` pipelines idempotent requests; `AsyncHTTPClient::Request` holds an async request and response.
+  - `URL` parses and escapes URLs; `HTTPResponse::responses()` copies headers; `responseviews()` borrows them until the next request or reset; `HTTPHeaders` and `HTTPParser` are internal.
+  - `HTTPClient` blocks; `AsyncHTTPClient` pipelines idempotent requests; `AsyncHTTPClient::Request` holds an async request and response, with `get`/`head`/`del`/`options`/`post`/`put`/`patch` wrappers over `send`.
   - `Resolver` and `URL` constructors resolve the host on every connect (IDN hosts as A-labels).
+  - `timing(id)` sets the `dtiming` key suffix for `http::connect(<id>)`, `http::<verb>(<id>)` and zero-length `http::retry(<id>)` counts; keys have no `(<id>)` when unset.
+  - `metrics(w)` writes `http_client_requests_total{code|error_type}`, `http_client_request_duration_seconds`, and `http_client_{request,response}_body_size_bytes`, labeled `server_address` and `server_port`; `stats(s)` sends a client's requests to a shared `PrometheusHTTPStats` instead. Blocking clients reset local metrics when their endpoint labels change. Request bytes count reported write progress (flushed chunks for streaming uploads).
+- [ClientPool.h](ClientPool.h)
+  - `ClientPool` spreads requests over weighted servers (smooth weighted round-robin) with failure backoff; `refresh()` reads `servers` (`host:port[*weight],...` or `unix:path[*weight]`, weight > 0), `pathprefix`, `minconnections`, `maxconnections`, `connecttimeout`, `iotimeout` and `tls.enable` (`C::tls(bool)` on new clients); clients get `C::timing(section)`.
+  - `HTTPClientPool<C>` leases blocking clients (`HTTPClient`/`HTTPTLSClient`) per `Request`; `AsyncHTTPClientPool<C>` grows `AsyncHTTPClient`/`AsyncHTTPTLSClient` connections per server. Both retry replayable requests on another server; the blocking pool keeps up to `minconnections` idle clients per server and, with `maxconnections`, waits for a client (`http::wait(<section>)`).
+  - `ClientPool::metrics(w)` writes per-server `http_client_*` series labeled `pool`, `server_address`, and `server_port`, plus `http_client_open_connections{state}`, `http_client_active_requests`, and `http_client_retries_total`.
 - [HTTPServer.h](HTTPServer.h)
   - `HTTPServerSocket` serves HTTP and `http.docroot` (default `${installdir}/htdocs`); replace mapped files atomically.
-  - `PrometheusWriter` formats `/metrics`; `PrometheusMetrics` tracks series; `PrometheusFamily`, `PrometheusStr`, `PrometheusLabel`, and `PrometheusLabels` describe them.
+  - `metrics()` writes `http_server_accepted_connections_total`, `http_server_open_connections`, and the `http_server_*` request families.
   - Scrapes support `timing=N`, `name[]=`, and `prometheus.label.*`.
+- [Prometheus.h](Prometheus.h)
+  - `PrometheusWriter` formats `/metrics`; `PrometheusMetrics` tracks series; `PrometheusFamily`, `PrometheusStr`, `PrometheusLabel`, and `PrometheusLabels` describe them.
+  - `PrometheusHTTPStats` counts requests by status class, a duration histogram, and body bytes for servers and clients.
 - [MPHTTPServer.h](MPHTTPServer.h)
   - `MPHTTPDaemon` supervises workers; `MPHTTPDispatcher` dispatches; `MPHTTPSocket` handles requests; `MPHTTPListenSocket` accepts; `SimpleMPHTTPListenSocket` constructs handlers.
   - `worker.maxrequests` controls recycling; `worker.acceptmany` is startup-only.
@@ -41,13 +52,13 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
 - [SMTPClient.h](SMTPClient.h)
   - `RFC821Addr` parses envelope addresses; `RFC822Addr` parses header addresses.
   - `SMTPClient` sends SMTP/LMTP mail.
-  - `AsyncSMTPClient` holds MAIL, RCPT and the message until an async `rcpt` or `enddata` sends them: one batch after `pipeline()`, else a command per reply (the message after its 354).
+  - `AsyncSMTPClient` holds MAIL, RCPT and the message until an async `rcpt` or `enddata` sends them: one batch after `pipeline()`, else a command per reply (the message after its 354). Data passed to `data()` is sent from the caller's buffer, which must stay valid until the `enddata` callback.
   - Async `vrfy` checks recipients without a transaction; `ehlo`/`helo`/`lhlo`, `auth`, `xclient`, `cmd`, `rset` and `quit` also take a callback.
   - With a `Resolver`, `connect` resolves a host and `mx` fails over across exchangers (RFC 5321); an exchanger list skips the lookup.
 - [TLSSocket.h](TLSSocket.h)
   - `TLSContext` attaches TLS; `TLSContext::Info` has session details. Clients verify by default (`tls.verify`); `tls.sshkey=false` self-signs an ephemeral key instead of `~/.ssh/id_*`.
-  - `HTTPTLSServer`, `HTTPTLSClient`, and `AsyncHTTPTLSClient` add HTTPS; `Resolver`/`URL` constructors use TLS for https URLs.
-  - `SMTPTLSClientT` backs `SMTPTLSClient` and `AsyncSMTPTLSClient` (trailing `TLSContext &`). Port 465 defaults to implicit TLS; configure `<section>.tls.enable` or `<section>.starttls.enable`. Async handshakes and STARTTLS don't block.
+  - `HTTPTLSServer`, `HTTPTLSClient`, and `AsyncHTTPTLSClient` add HTTPS; TLS defaults on for https URLs and ports 443 and 8443.
+  - `SMTPTLSClientT` backs `SMTPTLSClient` and `AsyncSMTPTLSClient` (trailing `TLSContext &`). Port 465 defaults to implicit TLS and 587 to STARTTLS; set `tls()` or `starttls(bool)`. Async handshakes and STARTTLS don't block.
 
 ## Threads and utilities
 

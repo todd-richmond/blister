@@ -43,6 +43,13 @@ public:
 	if (!combined) {
 	    host = fallback;
 	} else {
+#ifdef __linux__	// abstract: no '/' so never in the filesystem
+	    path = T("unix:");
+	    path += prog;
+	    path += T('.');
+	    path += achartotstring(to_string(getpid()));
+	    host = path.c_str();
+#else
 	    dir = T("./.blister.XXXXXX");
 	    if (!tmkdtemp(dir.data())) {
 		dir.clear();
@@ -52,6 +59,7 @@ public:
 	    }
 	    path = T("unix:") + dir + T("/sock");
 	    host = path.c_str();
+#endif
 	}
 	return true;
     }

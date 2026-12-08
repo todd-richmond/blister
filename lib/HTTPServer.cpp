@@ -41,20 +41,12 @@ static constexpr char CRLF[] = "\r\n";
 bool HTTPServerSocket::date;
 atomic_bool HTTPServerSocket::paused;
 
-// Prometheus default buckets
-static constexpr double DurationBounds[] = {
-    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10
-};
-
 static struct {
     atomic<uint64_t> accepted, conns;
-    atomic<uint64_t> codes[5];
-    atomic<uint64_t> durations[std::size(DurationBounds) + 1];
-    atomic<usec_t> duration;
-    atomic<ullong> rxbytes, txbytes;
+    PrometheusHTTPStats requests;
 } stats;
 
-const char *HTTPServerSocket::statusmsg(uint sts) {
+string_view HTTPServerSocket::statusmsg(uint sts) {
     switch (sts) {
     case 200: return "OK";
     case 201: return "Created";
@@ -757,7 +749,7 @@ string_view HTTPServerSocket::resource(string_view p) {
 
 void HTTPServerSocket::reply(const char *p, ulong len) {
     char key[64];
-    char *k = key;
+    char *k = key + 6;
     char *const last = key + sizeof (key) - 1;
     // RFC 9110 6.4.1: these have no body and 204/304 no length either
     const bool nolen = _status == 204 || _status == 304;
@@ -778,16 +770,10 @@ void HTTPServerSocket::reply(const char *p, ulong len) {
     iov[1].iov_len = nobody ? 0 : (iovlen_t)body.size();
     iov[2].iov_base = (char *)p;		// NOSONAR
     iov[2].iov_len = nobody ? 0 : (iovlen_t)len;
-    if (_status >= 100 && _status < 600)
-	stats.codes[_status / 100 - 1].fetch_add(1, memory_order_relaxed);
-    stats.durations[ranges::lower_bound(DurationBounds, (double)elapsed /
-	1e6) - DurationBounds].fetch_add(1, memory_order_relaxed);
-    stats.duration.fetch_add(elapsed, memory_order_relaxed);
     // an early error may leave the body unread
-    if (const ulong rx = min(postin, postsz))
-	stats.rxbytes.fetch_add(rx, memory_order_relaxed);
-    stats.txbytes.fetch_add((ullong)iov[0].iov_len + iov[1].iov_len +
-	iov[2].iov_len, memory_order_relaxed);
+    stats.requests.record(_status, elapsed, min(postin, postsz),
+	(ullong)iov[1].iov_len + iov[2].iov_len);
+    memcpy(key, "http::", 6);
     // Timing keeps every key forever: only 2xx API replies use a path prefix
     if (_status >= 200 && _status < 300) {
 	const string_view res(staticfile ? "file" : resource(path));
@@ -803,8 +789,7 @@ void HTTPServerSocket::reply(const char *p, ulong len) {
 	for (char c : res)
 	    put(c);
     } else {
-	memcpy(key, "http::", 6);
-	k = to_chars(key + 6, last, _status).ptr;
+	k = to_chars(k, last, _status).ptr;
     }
     *k = '\0';
     staticfile = false;
@@ -888,16 +873,16 @@ void HTTPServerSocket::sendmetrics(bool close) {
     metrics(w);
     if (top)
 	w.timing(dtiming, top);
-    status(200, w.contenttype(), 0, nullptr, close);
+    status(200, w.contenttype(), 0, {}, close);
     *this << w.finish();
     reply();
 }
 
-void HTTPServerSocket::status(uint sts, const char *mime, time_t mtime, const
-    char *str, bool close) {
+void HTTPServerSocket::status(uint sts, string_view mime, time_t mtime,
+    string_view str, bool close) {
     char dt[30];
 
-    if (!str)
+    if (str.empty())
 	str = statusmsg(sts);
     hdrs.reset();
     ss.reset();
@@ -913,7 +898,7 @@ void HTTPServerSocket::status(uint sts, const char *mime, time_t mtime, const
 	}
 	header("Date", now);
     }
-    if (mime)
+    if (!mime.empty())
 	header("Content-Type", mime);
     if (mtime)
 	header("Last-Modified", httpdate(mtime, dt));
@@ -927,17 +912,19 @@ void HTTPServerSocket::status(uint sts, const char *mime, time_t mtime, const
     }
 }
 
-void HTTPServerSocket::header(const char *attr, const char *val) {
+void HTTPServerSocket::header(string_view attr, string_view val) {
     hdrs.writev(attr, ": ", val, CRLF);
 }
 
 void HTTPServerSocket::error(uint sts, bool close) {
-    error(sts, statusmsg(sts), close);
+    error(sts, statusmsg(sts).data(), close);
 }
 
 void HTTPServerSocket::error(uint sts, const char *errstr, bool close) {
-    status(sts, "text/plain", 0, errstr, close);
-    ss.writev(sts, ' ', errstr, CRLF);
+    const string_view why(errstr);
+
+    status(sts, "text/plain", 0, why, close);
+    ss.writev(sts, ' ', why, CRLF);
     reply();
 }
 
@@ -946,30 +933,12 @@ void HTTPServerSocket::done() {
 }
 
 void HTTPServerSocket::metrics(PrometheusWriter &w) const {
-    static constexpr PrometheusLabel codes[] = {
-	{"code", "1xx"}, {"code", "2xx"}, {"code", "3xx"}, {"code", "4xx"},
-	{"code", "5xx"}
-    };
-    array<uint64_t, std::size(stats.durations)> durations;
-
-    for (size_t i = 0; i < std::size(durations); ++i)
-	durations[i] = stats.durations[i].load(memory_order_relaxed);
-    w.counter({"http_accepted_connections", "Accepted HTTP connections"},
-	stats.accepted.load(memory_order_relaxed));
-    w.gauge({"http_connections", "Open HTTP connections"},
+    w.counter({"http_server_accepted_connections",
+	"Accepted HTTP connections"}, stats.accepted.load(
+	memory_order_relaxed));
+    w.gauge({"http_server_open_connections", "Open HTTP connections"},
 	(double)stats.conns.load(memory_order_relaxed));
-    for (size_t i = 0; i < std::size(codes); ++i)
-	w.counter({"http_requests", "HTTP requests by status class"},
-	    stats.codes[i].load(memory_order_relaxed), {codes[i]});
-    w.family({"http_request_duration", "HTTP request duration", "seconds"},
-	PrometheusWriter::Histogram);
-    w.buckets(PrometheusWriter::Histogram, DurationBounds,
-	span<const uint64_t>(durations), (double)stats.duration.load(
-	memory_order_relaxed) / 1e6, {});
-    w.counter({"http_request_body", "HTTP request body size", "bytes"},
-	stats.rxbytes.load(memory_order_relaxed));
-    w.counter({"http_response", "HTTP response size", "bytes"},
-	stats.txbytes.load(memory_order_relaxed));
+    stats.requests.report(w, "http_server");
     cntrstats.report(w);
     gaugestats.report(w);
     gdstats.report(w);
@@ -1061,10 +1030,10 @@ void HTTPServerSocket::get(bool head) {
     ::close(fd);
 }
 
-const char *HTTPServerSocket::mimetype(const char *ext) const {
+string_view HTTPServerSocket::mimetype(const char *ext) const {
     struct mimeent {
 	attrkey ext;
-	const char *type;
+	string_view type;
     };
     // literal keys hash at compile time; sorted by hash for lookup
     static constexpr auto mime = [] {
@@ -1168,528 +1137,4 @@ const char *HTTPServerSocket::mimetype(const char *ext) const {
 	    return it->type;
     }
     return "application/octet-stream";
-}
-
-// UNIX loaders may try to construct static objects > 1 time
-template<PrometheusWriter::Type T>
-static PrometheusMetrics &registry(void) {
-    static constexpr double MsecBounds[] = {
-	5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000
-    };
-    static PrometheusMetrics metrics(T, T == PrometheusWriter::Histogram ||
-	T == PrometheusWriter::GaugeHistogram ? span(MsecBounds) :
-	span<const double>());
-
-    return metrics;
-}
-
-PrometheusMetrics &cntrstats(registry<PrometheusWriter::Counter>());
-PrometheusMetrics &gaugestats(registry<PrometheusWriter::Gauge>());
-PrometheusMetrics &gdstats(registry<PrometheusWriter::GaugeHistogram>());
-PrometheusMetrics &sumstats(registry<PrometheusWriter::Summary>());
-PrometheusMetrics &tdstats(registry<PrometheusWriter::Histogram>());
-string_view PrometheusWriter::pfx;
-
-// the first OpenMetrics entry wins, else the first text one
-PrometheusWriter::PrometheusWriter(const char *accept) {
-    string_view a(accept ? accept : ""), pick;
-
-    while (!a.empty()) {
-	size_t comma = a.find(',');
-	string_view e(a.substr(0, comma)), type(e.substr(0, e.find(';')));
-
-	a = comma == a.npos ? string_view() : a.substr(comma + 1);
-	type.remove_prefix(min(type.find_first_not_of(' '), type.size()));
-	if (type.starts_with("application/openmetrics-text")) {
-	    om = true;
-	    pick = e;
-	    break;
-	} else if (pick.empty() && type.starts_with("text/plain")) {
-	    pick = e;
-	}
-    }
-    if (size_t pos = pick.find("escaping="); pos != pick.npos)
-	esc = pick.substr(pos + 9).starts_with("allow-utf-8") ? Utf8 :
-	    Underscores;
-}
-
-const char *PrometheusWriter::contenttype(void) const {
-    static constexpr const char *types[2][3] = {
-	{
-	    "text/plain; version=0.0.4; charset=utf-8",
-	    "text/plain; version=0.0.4; charset=utf-8; escaping=underscores",
-	    "text/plain; version=0.0.4; charset=utf-8; escaping=allow-utf-8"
-	}, {
-	    "application/openmetrics-text; version=1.0.0; charset=utf-8",
-	    "application/openmetrics-text; version=1.0.0; charset=utf-8; "
-		"escaping=underscores",
-	    "application/openmetrics-text; version=1.0.0; charset=utf-8; "
-		"escaping=allow-utf-8"
-	}
-    };
-
-    return types[om][esc];
-}
-
-void PrometheusWriter::counter(const PrometheusFamily &f, ullong val,
-    PrometheusLabels labels) {
-    family(f, Counter);
-    sample("_total", labels, val);
-}
-
-void PrometheusWriter::distribution(Type type, span<const double> bounds,
-    span<const ulong> counts, double sum, PrometheusLabels labels) {
-    buckets(type, bounds, counts, sum, labels);
-}
-
-template<class C>
-void PrometheusWriter::buckets(Type type, span<const double> bounds,
-    span<const C> counts, double sum, PrometheusLabels labels) {
-    bool gauge = type == GaugeHistogram;
-    uint64_t cnt = 0;
-    string le;
-
-    if (skip)
-	return;
-    for (size_t i = 0; i < counts.size(); ++i) {
-	cnt += counts[i];
-	le.clear();
-	if (i < bounds.size())
-	    number(le, bounds[i]);
-	else
-	    le = "+Inf";
-	sample("_bucket", labels, cnt, {{"le", le}});
-    }
-    sample(gauge ? "_gcount" : "_count", labels, cnt);
-    sample(gauge ? "_gsum" : "_sum", labels, sum);
-}
-
-void PrometheusWriter::escape(string &s, string_view val) {
-    for (;;) {
-	const size_t pos = val.find_first_of("\"\\\n");
-
-	s += val.substr(0, pos);
-	if (pos == val.npos)
-	    break;
-	const char c = val[pos];
-
-	s += '\\';
-	s += c == '\n' ? 'n' : c;
-	val.remove_prefix(pos + 1);
-    }
-}
-
-void PrometheusWriter::family(const PrometheusFamily &f, Type type) {
-    static constexpr const char *types[] = {
-	"counter", "gauge", "gaugehistogram", "histogram", "info", "stateset",
-	"summary"
-    };
-    static constexpr string_view suffixes[] = {
-	"_total", "", "", "", "_info", "", ""
-    };
-    auto out = back_inserter(s);
-    string n(pfx);
-    string qname;
-    string_view sfx(suffixes[type]);
-    const char *tname = types[type];
-
-    n += f.name;
-    if (esc != Utf8 && !PrometheusStr::legacy(n, true))
-	n = underscore(n, true);
-    if (n.ends_with(sfx))
-	n.resize(n.size() - sfx.size());
-    if (!f.unit.empty() && !n.ends_with(format("_{}", f.unit)))
-	format_to(back_inserter(n), "_{}", f.unit);
-    if (n == name && type == cur)
-	return;
-    cur = type;
-    name = std::move(n);
-    quote = esc == Utf8 && !PrometheusStr::legacy(name, true);
-    skip = !names.empty() && ranges::none_of(names, [&](const string &m) {
-	if (!m.starts_with(name))
-	    return false;
-	const string_view tail = string_view(m).substr(name.size());
-
-	if (tail.empty() || tail == sfx)
-	    return true;
-	if (type == GaugeHistogram)
-	    return tail == "_bucket" || tail == "_gcount" || tail == "_gsum";
-	return ((type == Histogram || type == Summary) &&
-	    (tail == "_count" || tail == "_sum")) ||
-	    (type == Histogram && tail == "_bucket");
-    });
-    if (skip)
-	return;
-    // text 0.0.4 names families by sample and lacks the OpenMetrics types
-    if (om) {
-	sfx = {};
-    } else if (type == GaugeHistogram) {
-	tname = "histogram";
-    } else if (type == Info || type == StateSet) {
-	tname = "gauge";
-    }
-    if (quote) {
-	qname = '"';
-	escape(qname, name);
-	qname += sfx;
-	qname += '"';
-    } else {
-	qname = name;
-	qname += sfx;
-    }
-    if (!f.help.empty())
-	format_to(out, "# HELP {} {}\n", qname, f.help);
-    format_to(out, "# TYPE {} {}\n", qname, tname);
-    if (om && !f.unit.empty())
-	format_to(out, "# UNIT {} {}\n", qname, f.unit);
-}
-
-const string &PrometheusWriter::finish(void) {
-    if (om)
-	s += "# EOF\n";
-    return s;
-}
-
-void PrometheusWriter::gauge(const PrometheusFamily &f, double val,
-    PrometheusLabels labels) {
-    family(f, Gauge);
-    sample("", labels, val);
-}
-
-void PrometheusWriter::info(const PrometheusFamily &f, PrometheusLabels
-    labels) {
-    family(f, Info);
-    sample("_info", labels, 1);
-}
-
-void PrometheusWriter::labelname(string &str, string_view n) const {
-    if (PrometheusStr::legacy(n, false)) {
-	str += n;
-    } else if (esc == Utf8) {
-	str += '"';
-	escape(str, n);
-	str += '"';
-    } else {
-	str += underscore(n, false);
-    }
-}
-
-void PrometheusWriter::labels(const Config &cfg) {
-    const tstring keys(cfg.get(T("prometheus.labels")));
-
-    for (tstring_view v(keys); !v.empty(); ) {
-	size_t comma = v.find(',');
-	tstring_view n(v.substr(0, comma));
-	tstring val;
-
-	v = comma == v.npos ? tstring_view() : v.substr(comma + 1);
-	n.remove_prefix(min(n.find_first_not_of(T(" \t")), n.size()));
-	n = n.substr(0, n.find_last_not_of(T(" \t")) + 1);
-	if (n.empty() || (val = cfg.get(tstring(T("prometheus.label.")) +=
-	    n)).empty())
-	    continue;
-	string key(tstringtoastring(tstring(n))), text;
-
-	if (esc != Utf8 && !PrometheusStr::legacy(key, false))
-	    key = underscore(key, false);
-	if (ranges::find(tags, key, &pair<string, string>::first) != tags.end())
-	    continue;
-	labelname(text, key);
-	text += "=\"";
-	escape(text, tstringtoastring(val));
-	text += '"';
-	tags.emplace_back(std::move(key), std::move(text));
-    }
-}
-
-void PrometheusWriter::number(string &s, double val) {
-    size_t len = s.size();
-
-    format_to(back_inserter(s), "{:.6f}", val);
-    while (s.size() > len && s.back() == '0')
-	s.pop_back();
-    if (s.size() > len && s.back() == '.')
-	s.pop_back();
-}
-
-void PrometheusWriter::putlabel(const PrometheusLabel &l) {
-    if (l.name.flags & PrometheusStr::Name)
-	s += l.name;
-    else
-	labelname(s, l.name);
-    s += "=\"";
-    if (l.value.flags & PrometheusStr::Clean)
-	s += l.value;
-    else
-	escape(s, l.value);
-    s += '"';
-}
-
-template<class V>
-void PrometheusWriter::sample(string_view suffix, PrometheusLabels labels,
-    V val, PrometheusLabels extra) {
-    auto out = back_inserter(s);
-    bool comma = false;
-    const bool lbls = !tags.empty() || !labels.empty() || !extra.empty();
-    const auto has = [this](PrometheusLabels ls, string_view key) {
-	return ranges::any_of(ls, [this, key](const PrometheusLabel &l) {
-	    if (esc != Utf8 && !(l.name.flags & PrometheusStr::Name) &&
-		!PrometheusStr::legacy(l.name, false))
-		return underscore(l.name, false) == key;
-	    return l.name == key;
-	});
-    };
-
-    if (skip)
-	return;
-    // a quoted name moves inside the braces
-    if (quote) {
-	s += "{\"";
-	escape(s, name);
-	s += suffix;
-	s += lbls ? "\"," : "\"";
-    } else {
-	s += name;
-	s += suffix;
-	if (lbls)
-	    s += '{';
-    }
-    for (const auto &[key, text] : tags) {
-	if (has(labels, key) || has(extra, key))
-	    continue;
-	if (comma)
-	    s += ',';
-	comma = true;
-	s += text;
-    }
-    for (PrometheusLabels ls : {labels, extra}) {
-	for (const PrometheusLabel &l : ls) {
-	    if (comma)
-		s += ',';
-	    comma = true;
-	    putlabel(l);
-	}
-    }
-    if (quote || lbls)
-	s += '}';
-    if constexpr (is_floating_point_v<V>) {
-	// -ffast-math folds isnan/isinf to false
-	auto bits = bit_cast<uint64_t>((double)val);
-
-	if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {
-	    s += bits << 12 ? " NaN" : (int64_t)bits < 0 ? " -Inf" : " +Inf";
-	} else {
-	    s += ' ';
-	    number(s, val);
-	}
-	s += '\n';
-    } else {
-	format_to(out, " {}\n", val);
-    }
-}
-
-void PrometheusWriter::stateset(const PrometheusFamily &f,
-    initializer_list<pair<string_view, bool>> states) {
-    family(f, StateSet);
-    for (const auto &[state, on] : states)
-	sample("", {{name, state}}, on ? 1 : 0);
-}
-
-void PrometheusWriter::summary(const PrometheusFamily &f, ullong count,
-    double sum, PrometheusLabels labels) {
-    family(f, Summary);
-    sample("_count", labels, count);
-    sample("_sum", labels, sum);
-}
-
-void PrometheusWriter::timing(const Timing &t, size_t top) {
-    static constexpr auto bounds = [] {
-	array<double, std::size(Timing::Limits)> a{};
-
-	for (size_t i = 0; i < a.size(); ++i)
-	    a[i] = (double)Timing::Limits[i] / 1e6;
-	return a;
-    }();
-    if (!top)
-	return;
-    const vector<Timing::Row> rows(t.snapshot(false, top));
-
-    if (rows.empty())
-	return;
-    family({"timing", "Call durations", "seconds"}, Histogram);
-    if (skip)
-	return;
-    for (const Timing::Row &row : rows) {
-#ifdef UNICODE
-	const string key(tstringtoastring(row.key));
-#else
-	const string_view key(row.key);
-#endif
-
-	buckets(Histogram, bounds, span<const uint64_t>(row.cnts),
-	    (double)row.tot / 1e6, {{"key", key}});
-    }
-}
-
-// one '_' per invalid UTF-8 character, as Prometheus escapes
-string PrometheusWriter::underscore(string_view n, bool metric) {
-    string r;
-
-    if (n.empty() || (n[0] >= '0' && n[0] <= '9'))
-	r += '_';
-    for (char c : n) {
-	if (((uchar)c & 0xc0) != 0x80)
-	    r += PrometheusStr::legacy(c, metric) ? c : '_';
-    }
-    return r;
-}
-
-void PrometheusMetrics::describe(const PrometheusFamily &f,
-    span<const double> b) {
-    FastSpinWLocker lkr(lck);
-    Family &fam = family(f.name);
-
-    if (!b.empty() && fam.series.empty())
-	fam.bounds.assign(b.begin(), b.end());
-    fam.help = f.help;
-    fam.unit = f.unit;
-}
-
-PrometheusMetrics::Family &PrometheusMetrics::family(const PrometheusStr
-    &name) {
-    auto [it, added] = fams.try_emplace(name.key());
-    Family &fam = it->second;
-
-    if (added) {
-	fam.bounds.assign(defbounds.begin(), defbounds.end());
-	fam.name = name;
-    }
-    return fam;
-}
-
-void PrometheusMetrics::report(PrometheusWriter &w) const {
-    FastSpinRLocker lkr(lck);
-    vector<uint64_t> cnts;
-    vector<const Family *> sorted;
-
-    sorted.reserve(fams.size());
-    for (const auto &[hash, fam] : fams) {
-	if (!fam.series.empty())
-	    sorted.push_back(&fam);
-    }
-    ranges::sort(sorted, {}, [](const Family *f) -> const string & {
-	return f->name;
-    });
-    for (const Family *fam : sorted) {
-	w.family({fam->name, fam->help, fam->unit}, type);
-	if (w.skip)
-	    continue;
-	if (type == PrometheusWriter::Histogram ||
-	    type == PrometheusWriter::GaugeHistogram)
-	    cnts.resize(fam->bounds.size() + 1);
-	for (const Series *ser : fam->series) {
-	    const PrometheusLabels lbls(ser->labels.data(), ser->labels.size());
-	    llong sum = (llong)ser->sum.load(memory_order_relaxed);
-
-	    if (type == PrometheusWriter::Counter) {
-		w.sample("_total", lbls, sum);
-	    } else if (type == PrometheusWriter::Gauge) {
-		w.sample("", lbls, sum);
-	    } else if (type == PrometheusWriter::Summary) {
-		w.sample("_count", lbls, ser->cnts[0].load(
-		    memory_order_relaxed));
-		w.sample("_sum", lbls, sum);
-	    } else {
-		for (size_t i = 0; i < cnts.size(); ++i)
-		    cnts[i] = ser->cnts[i].load(memory_order_relaxed);
-		w.buckets(type, fam->bounds, span<const uint64_t>(cnts),
-		    (double)sum, lbls);
-	    }
-	}
-    }
-}
-
-PrometheusMetrics::Series *PrometheusMetrics::series(const PrometheusStr
-    &name, PrometheusLabels labels, strhash_t hash) {
-    {
-	FastSpinRLocker lkr(lck);
-
-	if (auto it = smap.find(hash); it != smap.end())
-	    return &it->second;
-    }
-
-    FastSpinWLocker lkr(lck);
-    auto [it, added] = smap.try_emplace(hash);
-    Series &ser = it->second;
-    Family &fam = family(name);
-    size_t len = 0;
-
-    if (!added)
-	return &ser;
-    for (const PrometheusLabel &l : labels)
-	len += l.name.size() + l.value.size();
-    // reserved so the label views stay valid
-    ser.text.reserve(len);
-    for (const PrometheusLabel &l : labels) {
-	size_t pos = ser.text.size();
-	auto own = [&](size_t off, size_t n) {
-	    PrometheusStr str(string_view(ser.text).substr(off, n));
-
-	    str.hash = charhash(str.data(), str.size());
-	    str.flags = PrometheusStr::classify(str);
-	    return str;
-	};
-
-	ser.text += l.name;
-	ser.text += l.value;
-	ser.labels.emplace_back(own(pos, l.name.size()), own(pos +
-	    l.name.size(), l.value.size()));
-    }
-    ser.cnts = make_unique<atomic<uint64_t>[]>(fam.bounds.size() + 1);
-    ser.fam = &fam;
-    ser.hash = hash;
-    fam.series.push_back(&ser);
-    return &ser;
-}
-
-const PrometheusLabel &PrometheusMetrics::sizelabel(ullong size) {
-    static constexpr ullong limits[] = {
-	0, 32ULL << 10, 128ULL << 10, 512ULL << 10, 2ULL << 20, 8ULL << 20,
-	32ULL << 20, 128ULL << 20, 1ULL << 40
-    };
-    static constexpr PrometheusLabel labels[] = {
-	{"size", "0"}, {"size", "0-32Kb"}, {"size", "32Kb-128Kb"},
-	{"size", "128Kb-512Kb"}, {"size", "512Kb-2Mb"}, {"size", "2Mb-8Mb"},
-	{"size", "8Mb-32Mb"}, {"size", "32Mb-128Mb"}, {"size", "128Mb-1Tb"},
-	{"size", "infinite"}
-    };
-
-    return labels[ranges::lower_bound(limits, size) - limits];
-}
-
-void PrometheusMetrics::update(const PrometheusStr &name, llong val,
-    PrometheusLabels labels, Op op) {
-    strhash_t hash = name.key();
-    Series *ser;
-
-    for (const PrometheusLabel &l : labels)
-	hash = rapidmix(hash ^ l.name.key(), l.value.key() ^ RAPID_SECRET0);
-    ser = cache[hash & (CACHESIZE - 1)].load(memory_order_acquire);
-    if (UNLIKELY(!ser || ser->hash != hash)) {
-	ser = series(name, labels, hash);
-	cache[hash & (CACHESIZE - 1)].store(ser, memory_order_release);
-    }
-    if (op == Set) {
-	ser->sum.store((ullong)val, memory_order_relaxed);
-    } else {
-	ser->sum.fetch_add((ullong)(op == Add ? val : -val),
-	    memory_order_relaxed);
-	if (type == PrometheusWriter::Summary)
-	    ser->cnts[0].fetch_add(1, memory_order_relaxed);
-	else if (type == PrometheusWriter::Histogram ||
-	    type == PrometheusWriter::GaugeHistogram)
-	    ser->cnts[(size_t)(ranges::lower_bound(ser->fam->bounds,
-		(double)val) - ser->fam->bounds.begin())].fetch_add(op == Add ?
-		1 : (uint64_t)-1, memory_order_relaxed);
-    }
 }

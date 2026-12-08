@@ -57,7 +57,14 @@ Prefer:
   - Multi-line `/* * */` only for class docs, kept to a few lines.
   - Before finishing, reread every comment you added and cut or shorten it.
   - Lint suppressions: trailing `// NOLINT(...)`; `NOLINTNEXTLINE` only when that would exceed 80 cols.
-- Docs, comments, replies terse; no narration.
+
+## Replies
+Output only what the reviewer needs. Keep iteration replies short.
+- Lead with the result: what changed and where (file/symbol), plus decisions or open questions needing input.
+- Testing: one terse line (command, pass/fail count). Show failing output only. Don't list steps, each check, or passing output.
+- Don't restate the request, narrate exploration, recap diffs the reviewer can read, or explain obvious changes.
+- Mention deviations, risks, skipped steps, and untested paths. Omit everything else.
+- No summary section, headers, or tables for small changes. Don't repeat an earlier message.
 
 ## Working in this repo
 - Scope searches to sources; skip generated CMake, PCH, cache, `Testing/`, and backup directories. Use `rg` or offset reads for `lib/` files over 24 KB.
@@ -66,3 +73,4 @@ Prefer:
 - For local network probes, start server and client in the same sandbox command. When binding port 0, connect to the actual address from `sockname()`. Bound probes with `timeout`, not `pkill -f`.
 - Don't run downloaded package code (pip, toolchains); verify output by hand.
 - Don't `git stash -- <path>` with staged changes.
+

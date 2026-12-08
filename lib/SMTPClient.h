@@ -318,7 +318,10 @@ private:
     bool sendend(tstring_view c);
     bool settled(void);
     bool startdata(void);
-    bool stuff(const void *p, size_t sz, bool dotstuff = true);
+    // keep: a held message refers to p until sent instead of copying it
+    bool stuff(const void *p, size_t sz, bool dotstuff = true, bool keep =
+	false);
+    void stuffout(ostream &os, const char *p, size_t sz, bool dotstuff);
     void tally(void);
     void unhold(void);
     bool verify(const RFC822Addr &addr, const tchar *parms);
@@ -346,6 +349,12 @@ private:
 	bool delivery;
 	size_t end;			// bstrm offset after its held bytes
     };
+    struct Held {			// caller data sent at a bstrm offset
+	const char *p;
+	size_t pos;
+	size_t sz;
+	bool dots;
+    };
     vector<tstring> acceptedv;
     bool asyncdata = false;		// hold a transaction for a reply wait
     tstring badsts;
@@ -360,6 +369,8 @@ private:
     tstring frm;
     size_t gotn = 0;			// replies matched to expectv
     vector<tstring> hdrv;
+    size_t heldn = 0;			// heldv sent
+    vector<Held> heldv;
     bool lmtp = false;
     size_t maxsz = 0;
     bool mime = false;
@@ -387,7 +398,9 @@ private:
  */
 /*
  * from(), rcpt() and data() hold a transaction until an async rcpt() or
- * enddata() sends it: in one batch after pipeline(), else a command per reply
+ * enddata() sends it: in one batch after pipeline(), else a command per reply.
+ * data() buffers are sent uncopied so must stay valid until the enddata()
+ * callback
  */
 class BLISTER AsyncSMTPClient: public SMTPClient {
 public:

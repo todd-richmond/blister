@@ -185,6 +185,7 @@ public:
 	nullptr) {
 	SpinWLocker lkr(lck);
 
+	// cppcheck-suppress nullPointer
 	return set(key, tstrlen(key), val, tstrlen(val), sect, sect ?
 	    tstrlen(sect) : 0);
     }

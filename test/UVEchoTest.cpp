@@ -285,11 +285,10 @@ static void on_client_connect(uv_connect_t *req, int status) {
 	write_client(c);
 }
 
-// a leading NUL is a Linux abstract name that Sockaddr pads to the whole
-// sun_path so match the length bound by the server
+// a leading NUL is a Linux abstract name bound with Sockaddr::size()
 static int connect_unix(EchoClient *c, const Sockaddr &addr) {
     const char *name = ((const sockaddr_un *)addr)->sun_path;
-    size_t len = *name ? strlen(name) : sizeof (sockaddr_un::sun_path);
+    size_t len = *name ? strlen(name) : 1 + strlen(name + 1);
 
     return uv_pipe_connect2(&c->connreq, &c->sock.pipe, name, len, 0,
 	on_client_connect);

@@ -1,10 +1,10 @@
-set(blister_obj_INC_SOURCE Config.h Dispatch.h HTTPClient.h HTTPServer.h Log.h
-    LRUCache.h Resolver.h ResourcePool.h Service.h SMTPClient.h Socket.h
-    stdapi.h Streams.h Thread.h Timing.h)
+set(blister_obj_INC_SOURCE ClientPool.h Config.h Dispatch.h HTTPClient.h
+    HTTPServer.h Log.h LRUCache.h Prometheus.h Resolver.h ResourcePool.h
+    Service.h SMTPClient.h Socket.h stdapi.h Streams.h Thread.h Timing.h)
 
 set(blister_obj_LIB_SOURCE Config.cpp Dispatch.cpp HTTPClient.cpp HTTPServer.cpp
-    Log.cpp Resolver.cpp Service.cpp Socket.cpp SMTPClient.cpp Thread.cpp
-    Timing.cpp)
+    Log.cpp Prometheus.cpp Resolver.cpp Service.cpp Socket.cpp SMTPClient.cpp
+    Thread.cpp Timing.cpp)
 
 if(WIN32)
     list(APPEND blister_obj_LIB_SOURCE Windows.cpp)

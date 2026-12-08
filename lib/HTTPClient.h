@@ -19,9 +19,11 @@
 #define HTTPClient_h
 
 #include <deque>
+#include <ranges>
 #include <unordered_map>
 #include <vector>
 #include "Dispatch.h"
+#include "Prometheus.h"
 #include "Resolver.h"
 #include "Timing.h"
 
@@ -78,6 +80,14 @@ public:
     using attrmap = unordered_multimap<tstring, tstring, strihash, strieq>;
 
     void add(string_view hdr);
+    // views into the buffer, valid until the next request
+    auto all(void) const {
+	return hdrs | views::transform([this](const Hdr &h) {
+	    return pair<tstring_view, tstring_view>(
+		{ buf.data() + h.name, h.val - h.name },
+		{ buf.data() + h.val, h.vlen });
+	});
+    }
     void clear(void) {
 	buf.clear();
 	hdrs.clear();
@@ -88,14 +98,6 @@ public:
 		return buf.data() + h.val;
 	}
 	return nullptr;
-    }
-    attrmap map(void) const {
-	attrmap m;
-
-	for (const auto &h : hdrs)
-	    m.emplace(tstring(buf.data() + h.name, h.val - h.name),
-		buf.data() + h.val);
-	return m;
     }
 
 private:
@@ -129,19 +131,20 @@ public:
     const tchar *response(tstring_view name) const {
 	return reshdrs.find(name);
     }
-    attrmap responses(void) const { return reshdrs.map(); }
+    attrmap responses(void) const {
+	attrmap m;
+
+	for (const auto &[name, value] : reshdrs.all())
+	    m.emplace(name, value);
+	return m;
+    }
+    // Borrowed until the next request or reset.
+    auto responseviews(void) const { return reshdrs.all(); }
 
     // a control character in hdr or val fails the next request with EINVAL
     template<typename C>
     void header(tstring_view hdr, const C &val) {
-	const auto start = hstrm.size();
-
-	hstrm.writev(hdr, T(": "), val);
-	hdrbad |= ranges::any_of(tstring_view(hstrm.str() + start, (size_t)(
-	    hstrm.size() - start)), [](tchar c) {
-	    return ((tuchar)c < ' ' && c != '\t') || c == 0x7f;
-	});
-	hstrm.write(T("\r\n"));
+	writeheader(hstrm, hdrbad, hdr, val);
     }
     void headers(tstring_view hdrs) { hstrm << hdrs; }
 
@@ -157,12 +160,15 @@ protected:
     };
 
     // EINVAL on header injection; consumes hstrm and small bodies (datasz 0)
-    bool buildreq(string &out, const tchar *op, const tchar *path,
+    bool buildreq(string &out, tstring_view op, const tchar *path,
 	string_view host, bool keep, bool length, const void *data,
 	ulong &datasz);
-    static Method classify(const tchar *op);
+    static Method classify(tstring_view op);
     static string hosthdr(const Sockaddr &sa);
     static string hosthdr(const tstring &name, const URL &url);
+    // server_address label: requested DNS name, else the IP
+    static string metrichost(const Sockaddr &sa);
+    static void timingkey(tstring &out, string_view verb, tstring_view id);
 
     // result capacity for need bytes + NUL: exact when the length is known
     ulong capfor(ulong need, bool exact) const;
@@ -180,6 +186,9 @@ protected:
 
 private:
     friend class AsyncHTTPClient;
+    friend class ClientPool;
+    template<class C>
+    friend class HTTPClientPool;
     template<class S>
     friend class HTTPParser;
 
@@ -190,6 +199,18 @@ private:
     static bool hashost(tstring_view hdrs);
     static bool parsenum(string_view s, ulong &n, bool hex);
     static bool parsestatus(string_view str, uint &code, bool &http11);
+    template<typename V>
+    static void writeheader(tbufferstream &out, bool &bad, tstring_view hdr,
+	const V &val) {
+	const auto start = out.size();
+
+	out.writev(hdr, T(": "), val);
+	bad |= ranges::any_of(tstring_view(out.str() + start, (size_t)(
+	    out.size() - start)), [](tchar c) {
+	    return ((tuchar)c < ' ' && c != '\t') || c == 0x7f;
+	});
+	out.write(T("\r\n"));
+    }
 };
 
 /*
@@ -262,7 +283,7 @@ public:
 
     friend tostream &operator <<(tostream &os, const HTTPClient &hc) {
 	os << hc.sts << '\n';
-	for (const auto &[key, value] : hc.responses())
+	for (const auto &[key, value] : hc.responseviews())
 	    os << key << ": " << value << '\n';
 	os << astringtotstring(string_view(hc.data(), hc.sz)) << '\n';
 	return os;
@@ -283,13 +304,15 @@ public:
 	uint timeout = SOCK_INFINITE) {
 	return connect(Sockaddr(host, port), keepalive, timeout);
     }
-    bool cmd(const tchar *cmd, const tchar *path, const void *data = nullptr,
+    bool cmd(tstring_view cmd, const tchar *path, const void *data = nullptr,
 	ulong len = 0, const msghdr *msgh = nullptr) {
 	return send(cmd, path, data, len, msgh);
     }
     bool del(const tchar *path) { return send(T("DELETE"), path); }
     bool get(const tchar *path) { return send(T("GET"), path); }
     bool head(const tchar *path) { return send(T("HEAD"), path); }
+    // http_client_* series labeled server_address and server_port
+    void metrics(PrometheusWriter &w) const;
     bool options(const tchar *path) { return send(T("OPTIONS"), path); }
     bool patch(const tchar *path, const void *data, ulong len,
 	const msghdr *msgh = nullptr) {
@@ -303,16 +326,25 @@ public:
 	const msghdr *msgh = nullptr) {
 	return send(T("PUT"), path, data, len, msgh);
     }
+    // record requests in s instead of this client's metrics()
+    void stats(PrometheusHTTPStats &s) { sink = &s; }
     void timeout(uint r, uint w = SOCK_INFINITE) {
 	sock.rtimeout(rto = r);
 	sock.wtimeout(wto = w);
+    }
+    // dtiming keys http::connect(id), http::retry(id) and http::<verb>(id);
+    // without "(id)" when unset
+    void timing(tstring_view id) {
+	tid = id;
+	timingkey(ckey, "connect", tid);
+	timingkey(rkey, "retry", tid);
     }
     /*
      * chunked request body of unknown length: sendbegin(), sendchunk()s,
      * sendend() (true if a response arrived). If the server replies early
      * sendchunk() fails with err() 0 and that response
      */
-    bool sendbegin(const tchar *op, const tchar *path);
+    bool sendbegin(tstring_view op, const tchar *path);
     bool sendchunk(const void *data, ulong len) {
 	iovec iov;
 
@@ -337,7 +369,7 @@ protected:
 
     // after each connect, such as to start TLS
     virtual bool onconnect(void) { return true; }
-    bool send(const tchar *op, const tchar *path, const void *data = nullptr,
+    bool send(tstring_view op, const tchar *path, const void *data = nullptr,
 	ulong datasz = 0, const msghdr *msgh = nullptr);
     // socket options and an empty parser for a new connection
     void setup(void);
@@ -347,9 +379,19 @@ private:
 
     Step receive(bool head, bool &keep);
     void sendfail(void);
+    void setpeer(const Sockaddr &sa);
+    // begin: after any connect, for dtiming; start: for metrics
+    void timed(timing_t begin, timing_t start, ullong reqsz);
     bool transmit(const void *data, ulong datasz, size_t &off);
 
+    tstring ckey = T("http::connect");
+    PrometheusHTTPStats own;
+    tstring rkey = T("http::retry");
     bool shared = false;
+    PrometheusHTTPStats *sink = &own;
+    tstring tid, vkey;
+    ulong vsent = 0;
+    timing_t vstart = 0;
 };
 
 /*
@@ -364,10 +406,35 @@ public:
 	explicit Request(Dispatcher &d): DispatchObj(d) {}
 	explicit Request(DispatchObj &parent): DispatchObj(child, parent) {}
 
+	void del(DispatchCallback cb, AsyncHTTPClient &c, const tchar *path) {
+	    send(cb, c, T("DELETE"), path);
+	}
+	void get(DispatchCallback cb, AsyncHTTPClient &c, const tchar *path) {
+	    send(cb, c, T("GET"), path);
+	}
+	void head(DispatchCallback cb, AsyncHTTPClient &c, const tchar *path) {
+	    send(cb, c, T("HEAD"), path);
+	}
+	void options(DispatchCallback cb, AsyncHTTPClient &c, const tchar
+	    *path) {
+	    send(cb, c, T("OPTIONS"), path);
+	}
+	void patch(DispatchCallback cb, AsyncHTTPClient &c, const tchar *path,
+	    const void *data, ulong len) {
+	    send(cb, c, T("PATCH"), path, data, len);
+	}
+	void post(DispatchCallback cb, AsyncHTTPClient &c, const tchar *path,
+	    const void *data, ulong len) {
+	    send(cb, c, T("POST"), path, data, len);
+	}
+	void put(DispatchCallback cb, AsyncHTTPClient &c, const tchar *path,
+	    const void *data, ulong len) {
+	    send(cb, c, T("PUT"), path, data, len);
+	}
 	// NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method)
 	virtual void reset(void) { HTTPResponse::reset(); }
 	// data must remain valid until the callback is called
-	void send(DispatchCallback cb, AsyncHTTPClient &client, const tchar *op,
+	void send(DispatchCallback cb, AsyncHTTPClient &client, tstring_view op,
 	    const tchar *path, const void *data = nullptr, ulong datasz = 0);
 	void set_logprefix(const tchar *prefix) { logprefix = prefix; }
 
@@ -376,10 +443,18 @@ public:
 	virtual void result_grow(DispatchCallback cb, char *old, uint keepsize,
 	    uint newsize);
 
-	bool setup(DispatchCallback cb, AsyncHTTPClient &client,
-	    const tchar *op, const tchar *path, const void *data, ulong datasz);
+	ulong bodyprogress(void) const {
+	    const size_t headersz = req.size() -
+		(bodysz == Unknown ? 0 : bodysz - datasz);
+
+	    return written - (ulong)min<size_t>(written, headersz);
+	}
+	bool prepare(DispatchCallback cb, AsyncHTTPClient &client,
+	    tstring_view op, const tchar *path, const void *data, ulong datasz);
 	void queue(void) { client->submit(*this); }
 	bool replayable(void) const { return idem || (!written && !uncertain); }
+	bool setup(DispatchCallback cb, AsyncHTTPClient &client,
+	    tstring_view op, const tchar *path, const void *data, ulong datasz);
 	ulong unsent(void) const {
 	    return (ulong)req.size() + datasz - written;
 	}
@@ -391,28 +466,33 @@ public:
     private:
 	friend class AsyncHTTPClient;
 
-	AsyncHTTPClient *client = nullptr;
-	DispatchCallback caller;
-	const void *datap = nullptr;
-	string req;
-	ulong datasz = 0, written = 0;
-	timing_t start = 0;
 	uchar attempts = 0;
-	bool head = false, idem = true, uncertain = false;
+	ulong bodysz = 0;
+	DispatchCallback caller;
+	AsyncHTTPClient *client = nullptr;
+	const void *datap = nullptr;
+	ulong datasz = 0;
+	bool headreq = false, idem = true;
+	Request *qnext = nullptr;
+	timing_t queued = 0;
+	string req;
+	ullong sentbody = 0;
+	timing_t start = 0;
+	bool uncertain = false;
+	ulong written = 0;
     };
 
     // on a parent shares its group; parent callbacks must not delete the client
-    AsyncHTTPClient(Dispatcher &d, const Sockaddr &sa, Timing *tm = nullptr):
-	AsyncHTTPClient(new IOSocket(d, *this), sa, tm) {}
-    AsyncHTTPClient(DispatchObj &parent, const Sockaddr &sa, Timing *tm =
-	nullptr): AsyncHTTPClient(new IOSocket(parent, *this), sa, tm) {}
+    AsyncHTTPClient(Dispatcher &d, const Sockaddr &sa):
+	AsyncHTTPClient(new IOSocket(d, *this), sa) {}
+    AsyncHTTPClient(DispatchObj &parent, const Sockaddr &sa):
+	AsyncHTTPClient(new IOSocket(parent, *this), sa) {}
     // resolves url's host for every connection; address() is only valid in
     // the group's callbacks. TLS needs AsyncHTTPTLSClient
-    AsyncHTTPClient(Dispatcher &d, Resolver &r, const URL &url, Timing *tm =
-	nullptr): AsyncHTTPClient(new IOSocket(d, *this), r, url, tm) {}
-    AsyncHTTPClient(DispatchObj &parent, Resolver &r, const URL &url,
-	Timing *tm = nullptr): AsyncHTTPClient(new IOSocket(parent, *this), r,
-	url, tm) {}
+    AsyncHTTPClient(Dispatcher &d, Resolver &r, const URL &url):
+	AsyncHTTPClient(new IOSocket(d, *this), r, url) {}
+    AsyncHTTPClient(DispatchObj &parent, Resolver &r, const URL &url):
+	AsyncHTTPClient(new IOSocket(parent, *this), r, url) {}
     virtual ~AsyncHTTPClient() {
 	dns.reset();
 	intake.erase();
@@ -420,9 +500,22 @@ public:
     }
 
     const Sockaddr &address(void) const { return addr; }
+    // http_client_* series labeled server_address and server_port
+    void metrics(PrometheusWriter &w) const;
     uint numPending(void) const { return pending - 1; }
-    void status(tostream &out, uint indent) const;
+    // record requests in s instead of this client's metrics(); not after the
+    // first request
+    void stats(PrometheusHTTPStats &s) { sink = &s; }
     void timeout(uint connect, uint io) { cto = connect; rto = io; }
+    // dtiming keys http::connect(id), http::retry(id), http::wait(id) until
+    // sent and http::<verb>(id); without "(id)" when unset. Not after the
+    // first request
+    void timing(tstring_view id) {
+	tid = id;
+	Request::timingkey(ckey, "connect", tid);
+	Request::timingkey(rkey, "retry", tid);
+	Request::timingkey(wkey, "wait", tid);
+    }
 
     // pending counts requests + owner; self deletes once idle after release()
     void acquire(void) { pending++; }
@@ -469,8 +562,8 @@ private:
 	AsyncHTTPClient &client;
     };
 
-    AsyncHTTPClient(IOSocket *s, const Sockaddr &sa, Timing *tm);
-    AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url, Timing *tm);
+    AsyncHTTPClient(IOSocket *s, const Sockaddr &sa);
+    AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url);
 
     // Retry: resend requests sent once, Resend: resend all unanswered
     enum class Down { Fail, Retry, Resend };
@@ -483,7 +576,7 @@ private:
     Flow readall(void);
     Flow writeall(void);
     Step reserve(Request &r, ulong newcap);
-    void complete(Request &r, int err);
+    void complete(Request &r, int err, timing_t now = Timing::now());
     void connect(void);
     void connected(void);
     void dialfail(const tchar *cmd, int e, const tstring &why);
@@ -492,7 +585,6 @@ private:
     void enqueue(Request &r);
     void grown(void);
     void io(bool event = true);
-    void keys(const tstring &id);
     void opened(void);
     void resolved(void);
     void shake(void);
@@ -503,29 +595,27 @@ private:
 
     const tstring name;
     const string host;
-    tstring ckey;
-    atomic<ulong> connects = 0;
+    tstring ckey = T("http::connect");
     timing_t cstart = 0;
     atomic<uint> cto = 30 * 1000;
     unique_ptr<Resolver::Addr> dns;
     size_t dialed = 0;
     bool growing = false, inreserve = false;
-    vector<Request *> batch, inbox;
+    atomic<Request *> inbox = nullptr;	// lock free LIFO, reversed by drain
     atomic<const DispatchObj *> incaller = nullptr;
-    SpinLock inlock;
     Intake &intake;
     atomic<const Thread *> inthread = nullptr;	// self only within complete()
+    PrometheusHTTPStats own;
     HTTPParser<IOSocket> parser;
     atomic<uint> pending = 1;
     ushort port = 0;
-    atomic<ulong> requests = 0;
-    tstring rkey;
+    tstring rkey = T("http::retry");
     deque<Request *> rq;
     atomic<uint> rto = 90 * 1000;
+    PrometheusHTTPStats *sink = &own;
     IOSocket &sock;
     atomic<State> state = Closed;
-    Timing *timing;
-    tstring wkey;
+    tstring tid, vkey, wkey = T("http::wait");
     deque<Request *> wq;
 };
 

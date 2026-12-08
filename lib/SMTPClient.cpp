@@ -1534,9 +1534,16 @@ int SMTPClient::release(void) {
 
     if (!data || (go && badsts.empty() && !acceptedv.empty())) {
 	const size_t end = expectv[gotn].end;
+	const char *base = bstrm.view().data();
 
-	sstrm.write(bstrm.view().data() + released, (streamsize)(end -
-	    released));
+	for (; heldn < heldv.size() && heldv[heldn].pos < end; heldn++) {
+	    const Held &h = heldv[heldn];
+
+	    sstrm.write(base + released, (streamsize)(h.pos - released));
+	    released = h.pos;
+	    stuffout(sstrm, h.p, h.sz, h.dots);
+	}
+	sstrm.write(base + released, (streamsize)(end - released));
 	released = end;
 	if (sstrm.flush())
 	    return 1;
@@ -1590,6 +1597,8 @@ bool SMTPClient::connect(const Sockaddr &addr, uint to) {
 
 void SMTPClient::unhold(void) {
     bstrm.str({});
+    heldn = 0;
+    heldv.clear();
     released = 0;
     if (exchange(serial, false))
 	pipelined = false;
@@ -1893,14 +1902,15 @@ bool SMTPClient::verify(const RFC822Addr &addr, const tchar *parms) {
 bool SMTPClient::data(const void *start, size_t sz, bool dotstuff) {
     if (!datasent && !startdata())
 	return false;
-    return !start || stuff(start, sz, dotstuff);
+    return !start || stuff(start, sz, dotstuff, true);
 }
 
 bool SMTPClient::rawdata(tstring_view msg) {
 #ifdef UNICODE
     const string a(tstringtoastring(tstring(msg)));
 
-    return data(a.data(), a.size());
+    // a is temporary so it must be copied
+    return (datasent || startdata()) && stuff(a.data(), a.size());
 #else
     return data(msg.data(), msg.size());
 #endif
@@ -2097,7 +2107,7 @@ bool SMTPClient::data(const void *p, size_t sz, const tchar *type,
 	}
     }
     *strm << crlf << crlf;
-    return stuff(p, sz);
+    return stuff(p, sz, true, true);
 }
 
 bool SMTPClient::startdata() {
@@ -2263,26 +2273,35 @@ void SMTPClient::recip(const tchar *hdr, const vector<tstring> &v) {
 }
 
 // dotstuff also fixes bare LFs and, for DATA, leading dots
-bool SMTPClient::stuff(const void *data, size_t sz, bool dotstuff) {
-    const char *start = (const char *)data;
-    const char *end = start + sz;
-    const char *p = start, *pp = start;
-    const auto scan = chunked ? stuffscan<false> : stuffscan<true>;
-
+bool SMTPClient::stuff(const void *data, size_t sz, bool dotstuff, bool keep) {
     if (!sz)
 	return strm->good();
     if (chunked && strm == &bstrm && sz >= BDAT_CHUNK)
 	return bigchunk(data, sz, dotstuff);
-    while (dotstuff && (p = scan(p, end, start)) != end) {
-	strm->write(pp, p - pp);
-	strm->write(*p == '.' ? ".." : crlf, 2);
-	pp = ++p;
+    if (keep && strm == &bstrm && !chunked) {	// release() sends it
+	heldv.push_back({ (const char *)data, bstrm.view().size(), sz,
+	    dotstuff });
+	return bstrm.good();
     }
-    strm->write(pp, end - pp);
-    if (end[-1] != '\n')
-	strm->write(crlf, 2);
+    stuffout(*strm, (const char *)data, sz, dotstuff);
     return strm->good() && (!chunked || bstrm.view().size() < BDAT_CHUNK ||
 	sendchunk(false));
+}
+
+void SMTPClient::stuffout(ostream &os, const char *start, size_t sz, bool
+    dotstuff) {
+    const char *end = start + sz;
+    const char *p = start, *pp = start;
+    const auto scan = chunked ? stuffscan<false> : stuffscan<true>;
+
+    while (dotstuff && (p = scan(p, end, start)) != end) {
+	os.write(pp, p - pp);
+	os.write(*p == '.' ? ".." : crlf, 2);
+	pp = ++p;
+    }
+    os.write(pp, end - pp);
+    if (end[-1] != '\n')
+	os.write(crlf, 2);
 }
 
 string AsyncSMTPClient::ace(const tchar *name) {

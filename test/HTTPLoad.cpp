@@ -178,7 +178,7 @@ bool HTTPLoad::exec(LoadCmd &lc, usec_t &io) {
     for (const auto &[key, value] : hdrs)
 	hc.header(key, value);
     if (!cmd.body)
-	return hc.cmd(cmd.method.c_str(), path);
+	return hc.cmd(cmd.method, path);
     if (!ctype)
 	hc.header(T("content-type"), cmd.data.empty() ?
 	    T("application/octet-stream") :
@@ -189,8 +189,8 @@ bool HTTPLoad::exec(LoadCmd &lc, usec_t &io) {
 // -u sends the body chunked; an early reply ends the upload
 bool HTTPLoad::send(const HTTPCmd &cmd, const void *d, ulong len) {
     if (!chunksz)
-	return hc.cmd(cmd.method.c_str(), path, d, len);
-    if (!hc.sendbegin(cmd.method.c_str(), path))
+	return hc.cmd(cmd.method, path, d, len);
+    if (!hc.sendbegin(cmd.method, path))
 	return false;
     for (ulong off = 0; off < len; off += chunksz) {
 	if (!hc.sendchunk((const char *)d + off, min(chunksz, len - off)))
@@ -228,14 +228,11 @@ bool HTTPLoad::check(LoadCmd &lc, bool ret, ulong diff) {
     }
     if (fs.is_open())
 	fs << cmd.cmd << T(" status: ") << hc.status() << endl << endl;
-    // responses() copies every header
-    if (fs.is_open() || hc.response(T("set-cookie"))) {
-	for (const auto &[key, val] : hc.responses()) {
-	    if (fs.is_open())
-		fs << key << ": " << val << endl;
-	    if (!tstricmp(key.c_str(), T("set-cookie")))
-		cookie(tstring(val, 0, val.find(';')));
-	}
+    for (const auto &[key, val] : hc.responses()) {
+	if (fs.is_open())
+	    fs << key << ": " << val << endl;
+	if (stringieq(key, T("set-cookie")))
+	    cookie(tstring(val.substr(0, val.find(';'))));
     }
 #ifndef UNICODE	// TODO
     if (fs.is_open()) {
