@@ -1126,8 +1126,9 @@ void Resolver::Impl::sort(vector<Sockaddr> &addrs) {
 	    d.v6 = sa.ipv6();
 	    d.sa = &sa;
 	    dst.port(9);
-	    if ((s.open() || s.open(sa.family())) && s.connect(dst) &&
-		s.sockname(src)) {
+	    // macOS can't reconnect a connected UDP6 socket (EISCONN): reopen
+	    if (((s.open() && s.connect(dst)) || (s.open(sa.family()) &&
+		s.connect(dst))) && s.sockname(src)) {
 		const in6_addr b = v6addr(src);
 		uint n = 0;
 

@@ -672,6 +672,7 @@ static int unit(Dispatcher &dspr, Config &cfg, bool sync) {
     ofstream(hosts.c_str()) << "127.0.0.1 local.test\n";
     cfg.set(T("hosts"), hosts.c_str(), T("dns.resolver.test"));
     cfg.set(T("nameservers"), T("127.0.0.1:9"), T("dns.resolver.test"));
+    cfg.set(T("retransmit"), 0.2, T("dns.resolver.test"));	// macOS drops ICMPs
     cfg.set(T("tls.enable"), true, sect);
     cfg.set(T("tls.verify"), false, sect);
     cfg.set(T("tls.sshkey"), false, sect);
