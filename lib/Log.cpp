@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #ifndef _WIN32
 #include <dirent.h>
+#include <signal.h>
 #include <sys/file.h>
 #endif
 #include <sys/stat.h>
@@ -101,6 +102,14 @@ Log &Log::log(Tlsdata &tlsd, const Log::Escalator &escalator) {
 }
 
 int Log::FlushThread::onStart(void) {
+#ifndef _WIN32
+    sigset_t sigs;
+
+    // may start before Service blocks its signals: never take them here
+    sigfillset(&sigs);
+    pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
+#endif
+
     Locker lkr(l.lck);
 
     for (;;) {

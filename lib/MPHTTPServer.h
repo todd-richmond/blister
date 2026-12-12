@@ -107,11 +107,11 @@ protected:
 };
 
 /*
- * POST body from the request or, when http.post.local is set, a regular file
- * named by X-File or a SysV shared memory segment (file mapping name on
- * Windows) named by X-Shm-Id and X-Shm-Size, for large transfers from loopback
- * or UNIX socket peers only. A mapped file stays valid until the reply is sent
- * or the socket is destroyed
+ * POST body from the request or, for large transfers from loopback or UNIX
+ * socket peers only, a regular file named by X-File or a SysV shared memory
+ * segment (file mapping name on Windows) named by X-Shm-Id and X-Shm-Size (400
+ * if it can't be mapped). A mapped file stays valid until the reply is sent or
+ * the socket is destroyed
  */
 class BLISTERTLS ShMemHTTPSocket: public MPHTTPSocket {
 public:

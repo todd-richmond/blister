@@ -1273,7 +1273,12 @@ string Service::errstr() const {
 int Service::execute(int argc, const tchar * const *argv) {
     int ac;
     vector<const tchar *> av;
+#ifdef _WIN32
     const tchar *cmd = T("?");
+#else
+    const tchar *cmd = T("");
+    bool daemonize = false;
+#endif
     tstring prog, root;
     int ret = 0;
     Service::Status sts;
@@ -1312,6 +1317,9 @@ int Service::execute(int argc, const tchar * const *argv) {
 	    console = true;
 	} else if (tstreq(cmd, T("daemon"))) {
 	    console = false;
+#ifndef _WIN32
+	    daemonize = true;
+#endif
 	} else if (tstreq(cmd, T("installdir"))) {
 	    if (!reqarg(i, installdir, T("install directory required")))
 		return 1;
@@ -1409,6 +1417,10 @@ int Service::execute(int argc, const tchar * const *argv) {
     } else if (tstreq(cmd, T("version"))) {
 	tcout << ver << endl;
     } else {
+#ifndef _WIN32
+	// foreground unless --daemon, even without a terminal
+	console = !daemonize;
+#endif
 	ret = run(ac, av.data());
     }
     if (ret && errnum && !exiting)
@@ -1622,7 +1634,9 @@ int Daemon::onStart(int argc, const tchar * const *argv) {
     watch = cfg.get(T("watch.enable"), cfg.get(T("worker.count"), nworkers) >
 	1);
 #else
-    watch = cfg.get(T("watch.enable"), !console);
+    // multiple workers need a watcher to fork and replace them
+    watch = cfg.get(T("watch.enable"), !console) ||
+	cfg.get(T("worker.count"), 0U) > 1;
 #endif
     // workers share the log file
     mp = watch;

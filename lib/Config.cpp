@@ -67,6 +67,8 @@ void Config::erase(const strkey &key, const tchar *sect) {
     if (auto it = findkv(key, sect); it != amap.end()) {
 	const KV *kv = it->second;
 
+	if (UNLIKELY(ck))
+	    sum ^= kvhash(kv);
 	amap.erase(it);
 	delkv(kv);
     }
@@ -146,6 +148,15 @@ Config::kvmap::const_iterator Config::findkv(const strkey &key, const tchar
 
     return sect && *sect ? amap.find(joinkey(buf, str, sect, tstrlen(sect),
 	key.data(), key.size())) : amap.find(key);
+}
+
+// xor of these over the entries makes sum independent of the order and
+// history of set() calls
+strhash_t Config::kvhash(const KV *kv) {
+    const tchar *key = kv->key();
+
+    return rapid_hash(kv->val, kv->vlen * sizeof (tchar), rapid_hash(key,
+	tstrlen(key) * sizeof (tchar), (strhash_t)kv->quote));
 }
 
 // 1 allocation for key, val, state
@@ -364,10 +375,6 @@ Config &Config::set(const tchar *key, size_t klen, const tchar *val, size_t
     tstring_view fkey = UNLIKELY(slen) ? joinkey(kbuf, kstr, sect, slen, key,
 	klen) : tstring_view(key, klen);
 
-    if (UNLIKELY(ck))
-	sum = rapid_hash(vlen ? val : T(""), vlen * sizeof (tchar),
-	    rapid_hash(fkey.empty() ? T("") : fkey.data(),
-	    fkey.size() * sizeof (tchar), sum));
     if (auto it = append ? amap.find(fkey) : amap.end(); it != amap.end()) {
 	const KV *oldkv = it->second;
 
@@ -389,6 +396,11 @@ Config &Config::set(const tchar *key, size_t klen, const tchar *val, size_t
     KV *kv = newkv(fkey.data(), fkey.size(), val, vlen);
     auto [it, inserted] = amap.try_emplace(kv->key(), kv);
 
+    if (UNLIKELY(ck)) {
+	if (!inserted)
+	    sum ^= kvhash(it->second);
+	sum ^= kvhash(kv);
+    }
     if (order) {
 	kv->order = order++;
 	if (slen || !inserted)

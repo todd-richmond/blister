@@ -1442,14 +1442,23 @@ TLSContext::~TLSContext() {
     SSL_CTX_free(ctx.load(memory_order_relaxed));
 }
 
+static atomic_bool sslinit;
+
+// init() skips OpenSSL's atexit cleanup: fini runs after the static TLSContexts
+__attribute__((destructor)) static void sslfini(void) {
+    if (sslinit.load(memory_order_relaxed))
+	OPENSSL_cleanup();
+}
+
 bool TLSContext::init(const Config &cfg, const tchar *sect, tstring &err) {
     tstring keysrc;
     SSL_CTX *c = nullptr, *old;
     const bool verify = !srv && cfg.get(T("tls.verify"), true, sect);
 
     err.clear();
-    // static TLSContexts are freed after exit handlers run
+    // static TLSContexts are freed after exit handlers run: see sslfini()
     OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr);
+    sslinit.store(true, memory_order_relaxed);
     if (!srv || cfg.get(T("tls.enable"), false, sect)) {
 	if ((c = newctx(cfg, sect, srv, verify, err, keysrc)) == nullptr)
 	    return false;

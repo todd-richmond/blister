@@ -111,8 +111,7 @@ void ShMemHTTPSocket::post(void) {
 	Sockaddr peer;
 
 	// both map local resources into this process
-	if (!dspr.config().get(T("post.local"), false, section()) ||
-	    !peername(peer) || !peer.localhost()) {
+	if (!peername(peer) || !peer.localhost()) {
 	    error(403);
 	    return;
 	}

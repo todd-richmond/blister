@@ -46,8 +46,10 @@
  *   6) key += val appends the value
  *   7) repeated keys are stored as "last read key wins"
  *
- * cksum = true: checksum() is a rapidhash chain of every set() key/value
- * (including #include files), reset by clear() and non-append read()
+ * cksum = true: checksum() is the xor of a rapidhash of every key/value held
+ * (including #include files), so it changes only when the effective contents
+ * do: not for comments, line order, overridden duplicates or redundant set()s.
+ * It is 0 when empty. clear() and non-append read() restart it
  *
  *   host = hostname
  *   prog1.key1 = value1
@@ -297,6 +299,7 @@ private:
     Config &set(const tchar *key, size_t klen, const tchar *val, size_t vlen,
 	const tchar *sect, size_t slen, bool append = false);
     static void delkv(const KV *kv) { delete [] (const char *)kv; }
+    static strhash_t kvhash(const KV *kv);
     static KV *newkv(const tchar *key, size_t klen, const tchar *val, size_t
 	vlen);
     static tstring_view joinkey(tchar (&buf)[KEYSZ], tstring &str, const tchar

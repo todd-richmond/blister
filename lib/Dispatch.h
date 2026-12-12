@@ -339,6 +339,7 @@ public:
     DispatchCallback(DispatchObj &o, DispatchObj::DispatchObjCB c): obj(&o),
 	cb(c) {}
 
+    DispatchObj::DispatchObjCB callback(void) const { return cb; }
     DispatchObj *object(void) const { return obj; }
     __forceinline void ready(void) const { obj->ready(cb); }
 

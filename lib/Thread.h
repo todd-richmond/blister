@@ -154,6 +154,8 @@ public:
     const tstring &error(void) const { return err; }
     const tstring &name(void) const { return file; }
     bool close(void);
+    // forget the handle without unloading: the library stays loaded
+    void detach(void) { hdl = nullptr; file.erase(); }
     void *get(const tchar *symbol) const;
     bool open(const tchar *dll);
 

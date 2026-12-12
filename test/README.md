@@ -48,5 +48,5 @@ Sample, unit and load-test programs for `lib/`.
   - `./uhttpd [-p port] [-s]` runs in the console (default port 8080; `-p` overrides `httpd.http.host`).
   - `-s` serves HTTPS with a self-signed cert, or set `httpd.http.tls.*` keys.
   - On Unix it is an `MPHTTPServer`: `httpd.worker.count` > 1 forks prefork workers; it adds `/check`, `/metrics`, `/timing`, `/version`, `GET /pid` and POST replies with the body size and checksum.
-  - `httpd.http.post.local=true` tests file or shared-memory POST headers with trusted local clients.
+  - Local clients can send file or shared-memory POST headers.
 - `uvechotest` — libuv echo with the `echotest` CLI for comparison; built only if libuv is found.

@@ -323,7 +323,7 @@ if(CHECK_CPPCHECK)
     if(PROGRAM_CPPCHECK)
 	set(CMAKE_C_CPPCHECK ${PROGRAM_CPPCHECK}
 	    --enable=warning,style,performance,portability,missingInclude
-	    --force --inline-suppr -j 4 -q
+	    --force --inline-suppr -j 4 -q --std=c++${CMAKE_CXX_STANDARD}
 	    --suppressions-list=${CMAKE_SOURCE_DIR}/.cppcheck-suppressions
 	    --template="{file}:{line} {severity}={id} {message}")
 	set(CMAKE_CXX_CPPCHECK ${CMAKE_C_CPPCHECK})

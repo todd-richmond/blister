@@ -48,7 +48,7 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
 - [MPHTTPServer.h](MPHTTPServer.h)
   - `MPHTTPDaemon` supervises workers; `MPHTTPDispatcher` dispatches; `MPHTTPSocket` handles requests; `MPHTTPListenSocket` accepts; `SimpleMPHTTPListenSocket` constructs handlers.
   - `worker.maxrequests` controls recycling; `worker.acceptmany` is startup-only.
-  - `ShMemHTTPSocket` requires `http.post.local=true` and a local peer for file/shared-memory POSTs; proxies must strip these headers from untrusted requests.
+  - `ShMemHTTPSocket` accepts file/shared-memory POSTs from local peers only (403 otherwise); proxies must strip these headers from untrusted requests.
 - [SMTPClient.h](SMTPClient.h)
   - `RFC821Addr` parses envelope addresses; `RFC822Addr` parses header addresses.
   - `SMTPClient` sends SMTP/LMTP mail.
