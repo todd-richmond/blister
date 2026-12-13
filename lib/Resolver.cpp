@@ -423,9 +423,8 @@ Resolver::SysConfig Resolver::SysConfig::load(const tstring &path) {
 	adapters(all);
 #endif
     // a local caching nameserver is used only when it is the sole server
-    sys.servers = all | views::filter([](const Sockaddr &sa) {
-	return !sa.localhost();
-    }) | ranges::to<vector>();
+    copy_if(all.begin(), all.end(), back_inserter(sys.servers),
+	[](const Sockaddr &sa) { return !sa.localhost(); });
     if (sys.servers.empty())
 	sys.servers = std::move(all);
     return sys;
