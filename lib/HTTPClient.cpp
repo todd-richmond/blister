@@ -332,13 +332,14 @@ bool HTTPResponse::buildreq(string &out, tstring_view op, const tchar *path,
 	static constexpr size_t block = 64;
 	size_t i = 0;
 
-	// Reduce whole blocks so the compiler can vectorize long targets.
+	// reduce whole blocks so the compiler can vectorize long targets.
 	for (; v.size() - i >= block; i += block) {
 	    uchar mask = 0;
 
 	    for (size_t j = 0; j < block; ++j) {
 		const tchar c = v[i + j];
 
+		// cppcheck-suppress bitwiseOnBoolean
 		mask |= (uchar)((tuchar)c <= ' ' || c == 0x7f);
 	    }
 	    if (mask)

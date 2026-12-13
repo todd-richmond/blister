@@ -42,7 +42,10 @@ static constexpr int ERR_COUNT = 2;
 static constexpr usec_t ERR_TIME = 1000000;
 static constexpr usec_t EWMA_DIV = 100;
 static constexpr uint HDRLEN = ResolverResponse::HDRLEN;
+static constexpr uint MAXUDP = 4096;
 static constexpr uint MAXWIRE = 255;
+static constexpr uint OPTLEN = 11;
+static constexpr uint PREFETCH_SECS = 30;	// hit rate for long TTLs
 static constexpr const char *RCODES[] = {
     "NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED",
     "YXDOMAIN", "YXRRSET", "NXRRSET", "NOTAUTH", "NOTZONE", "RCODE11",
@@ -54,11 +57,8 @@ static constexpr double RTT_BOUNDS[RTT_BUCKETS - 1] = {
     0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
     0.256, 0.512, 1.024, 2.048, 4.096, 8.192
 };
-static constexpr uint MAXUDP = 4096;
-static constexpr uint OPTLEN = 11;
 static constexpr msec_t STALE_RECHECK = 30000;	// RFC 8767 suggested values
 static constexpr uint STALE_TTL = 30;
-static constexpr uint PREFETCH_SECS = 30;	// hit rate for long TTLs
 
 static __forceinline uint be16(const uchar *p) {
     return (uint)(p[0] << 8 | p[1]);
@@ -423,9 +423,9 @@ Resolver::SysConfig Resolver::SysConfig::load(const tstring &path) {
 	adapters(all);
 #endif
     // a local caching nameserver is used only when it is the sole server
-    for (const Sockaddr &sa : all)
-	if (!sa.localhost())
-	    sys.servers.push_back(sa);
+    sys.servers = all | views::filter([](const Sockaddr &sa) {
+	return !sa.localhost();
+    }) | ranges::to<vector>();
     if (sys.servers.empty())
 	sys.servers = std::move(all);
     return sys;
@@ -578,6 +578,10 @@ private:
 	Conn(Mux &m, const Sockaddr &a): Server(a.ip()), addr(a), mux(m) {}
 	virtual ~Conn() = default;
 
+	// close frees the sockets of an inactive server (mux lock held); the
+	// Conn stays because cached answers still point at it
+	virtual void close(void) {}
+	virtual void open(void) {}
 	virtual uint part(ushort) const { return 0; }
 
 	// returns errno; new queries are sent without the mux lock
@@ -592,7 +596,7 @@ private:
 	array<uint, 16> rcodes{};
 	usec_t errtime = 0;
 	uint errors = 0, queries = 0, timeouts = 0;
-	bool active = true, noedns = false;
+	bool active = true, closed = false, noedns = false;
     };
 
     class MuxReq {
@@ -600,23 +604,21 @@ private:
 	MuxReq(const Query &query, ushort id): q(query) { q.id(id); }
 
 	int slot(const Conn *c) const {
-	    for (uint i = 0; i < std::size(tried); ++i)
-		if (tried[i] == c)
-		    return (int)i;
-	    return -1;
-	}
-	void use(Conn *c) {
-	    int i = slot(c);
+	    const auto it = ranges::find(tried, c);
 
-	    if (i < 0)
-		i = (int)std::size(tried) - 1;
-	    for (; i > 0; --i)
-		tried[i] = tried[i - 1];
-	    tried[0] = c;
+	    return it == tried.end() ? -1 : (int)(it - tried.begin());
+	}
+	// most recently used first; a new server replaces the oldest
+	void use(Conn *c) {
+	    auto it = ranges::find(tried, c);
+
+	    if (it == tried.end())
+		*(it = tried.end() - 1) = c;
+	    ranges::rotate(tried.begin(), it, it + 1);
 	}
 
 	Query q;
-	Conn *tried[3] = {};
+	array<Conn *, 3> tried{};
 	usec_t first = 0, last = 0;
 	uint sent = 0;
     };
@@ -635,11 +637,17 @@ private:
     // length prefixed messages; idle streams are written inline like UDP
     class TCPConn final: public Conn {
     public:
-	TCPConn(Mux &m, const Sockaddr &a): Conn(m, a) {
-	    for (uint u = 0; u < m.socks; ++u)
-		socks.emplace_back(new Sock(*this, u));
-	}
+	TCPConn(Mux &m, const Sockaddr &a): Conn(m, a) { open(); }
 
+	void close(void) override {
+	    for (auto &s : socks)
+		s.release()->erase();		// freed once its callbacks end
+	    socks.clear();
+	}
+	void open(void) override {
+	    for (uint u = 0; u < mux.socks; ++u)
+		socks.push_back(make_unique<Sock>(*this, u));
+	}
 	// random IDs spread queries evenly over the streams
 	uint part(ushort id) const override {
 	    return id % (uint)socks.size();
@@ -648,7 +656,11 @@ private:
 	    socks[part(q.id())]->query(q);
 	    return 0;
 	}
-	void reset(uint part) override { (*socks[part]).reset(); }
+	// a callback in flight at close() may still report a failure
+	void reset(uint part) override {
+	    if (part < socks.size())
+		socks[part]->reset();
+	}
 
     private:
 	enum State { Closed, Connecting, Open };
@@ -696,11 +708,17 @@ private:
 
     class UDPConn final: public Conn {
     public:
-	UDPConn(Mux &m, const Sockaddr &a): Conn(m, a) {
-	    for (uint u = 0; u < m.socks; ++u)
-		socks.emplace_back(new Sock(*this));
-	}
+	UDPConn(Mux &m, const Sockaddr &a): Conn(m, a) { open(); }
 
+	void close(void) override {
+	    for (auto &s : socks)
+		s.release()->erase();		// freed once its callbacks end
+	    socks.clear();
+	}
+	void open(void) override {
+	    for (uint u = 0; u < mux.socks; ++u)
+		socks.push_back(make_unique<Sock>(*this));
+	}
 	int query(const Query &q) override;
 
     private:
@@ -732,6 +750,7 @@ private:
 
     void adjustWeight(Conn &c, usec_t usec, const Query *q, int err = 0,
 	usec_t now = 0);
+    void closeIdle(void);
     void failConn(Conn &c, int err, uint part = 0);
     void onReply(Conn &c, const uchar *p, uint n);
     Conn *pick(MuxReq &req, usec_t now, int &err);
@@ -867,7 +886,7 @@ private:
     uint minttl = 0, negttl = 300, prefetchhits = 5;
     Cache *other = nullptr;
     bool prefetch = true, servestale = true;
-    const tstring &section;
+    const tstring section;
 
     uint cached = 0, concurrent = 0, hits = 0, pending = 0, queries = 0;
     uint denialhits = 0, denials = 0, evictions = 0, prefetches = 0;
@@ -1243,14 +1262,32 @@ void Resolver::Mux::refresh(const SysConfig &sys) {
 	    return c->addr == sa;
 	});
 
-	if (it != conns.end())
+	if (it != conns.end()) {
+	    if ((*it)->closed) {
+		(*it)->open();
+		(*it)->closed = false;
+	    }
 	    (*it)->active = true;
-	else if (tcp)
-	    conns.emplace_back(new TCPConn(*this, sa));
-	else
-	    conns.emplace_back(new UDPConn(*this, sa));
+	} else if (tcp) {
+	    conns.push_back(make_unique<TCPConn>(*this, sa));
+	} else {
+	    conns.push_back(make_unique<UDPConn>(*this, sa));
+	}
     }
     nservers = max((uint)sys.servers.size(), 1U);
+    closeIdle();
+}
+
+// an inactive server's sockets go once no request awaits a reply from it;
+// lock held
+void Resolver::Mux::closeIdle(void) {
+    for (const auto &c : conns) {
+	if (c->active || c->closed || ranges::any_of(pending, [&c](const auto
+	    &p) { return p.second.slot(c.get()) >= 0; }))
+	    continue;
+	c->close();
+	c->closed = true;
+    }
 }
 
 void Resolver::Mux::stats(vector<ServerStats> &out) {
@@ -1383,16 +1420,16 @@ void Resolver::Mux::TCPConn::Sock::reset(void) {
 }
 
 void Resolver::Mux::TCPConn::Sock::run(void) {
-	const auto refill = [this](bool idle) {
-	    const FastLocker lkr(lock);
+    const auto refill = [this](bool idle) {
+	const FastLocker lkr(lock);
 
-	    if (out.empty()) {
-		busy = busy && !idle;
-		return false;
-	    }
-	    wbuf.swap(out);
-	    return true;
-	};
+	if (out.empty()) {
+	    busy = busy && !idle;
+	    return false;
+	}
+	wbuf.swap(out);
+	return true;
+    };
 
     for (;;) {
 	int n = 1;
@@ -1460,8 +1497,10 @@ void Resolver::Mux::UDPConn::Sock::onReadable(void) {
     }
     do {
 	if ((n = recvmmsg(fd(), hdr, BATCH, MSG_DONTWAIT, nullptr)) < 0) {
-	    if (!::blocked(sockerrno()))
-		conn.mux.failConn(conn, sockerrno());
+	    const int err = sockerrno();
+
+	    if (!::blocked(err))
+		conn.mux.failConn(conn, err);
 	    break;
 	}
 	for (uint u = 0; u < (uint)n; ++u)
@@ -1481,8 +1520,11 @@ void Resolver::Mux::UDPConn::Sock::onReadable(void) {
 	0)
 	if (n < (int)sizeof (buf))
 	    conn.mux.onReply(conn, buf, (uint)n);
-    if (!::blocked(sockerrno()))
-	conn.mux.failConn(conn, sockerrno());
+
+    const int err = sockerrno();
+
+    if (!::blocked(err))
+	conn.mux.failConn(conn, err);
     readable(onReadable);
 }
 #endif
@@ -1975,7 +2017,7 @@ void Resolver::Cache::resolve(ushort id, const ResolverResponse &resp,
     const Entry *want, Mux::Server *server) {
     Locker lkr(lock);
     Request *dr = nullptr;
-    ResolverResponse out(resp);
+    ResolverResponse stale;		// set by complete() to replace resp
 
     if (const auto it = idmap.find(id); it != idmap.end()) {
 	Node *node = it->second;
@@ -1984,7 +2026,7 @@ void Resolver::Cache::resolve(ushort id, const ResolverResponse &resp,
 	    return;
 	idmap.erase(it);
 	--pending;
-	dr = complete(*node, resp, server, out);
+	dr = complete(*node, resp, server, stale);
     } else if (const auto dit = direct.find(id); dit != direct.end()) {
 	if (want && want != &dit->second)
 	    return;
@@ -1993,6 +2035,9 @@ void Resolver::Cache::resolve(ushort id, const ResolverResponse &resp,
 	direct.erase(dit);
     }
     lkr.unlock();
+
+    const ResolverResponse &out = stale.getBuf() ? stale : resp;
+
     while (dr) {
 	Request *next = dr->nextwaiter;
 

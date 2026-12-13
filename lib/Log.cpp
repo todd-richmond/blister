@@ -689,7 +689,7 @@ void Log::strm_write_esc(tbufferstream &strm, const tchar *data, streamsize sz) 
 	    } else if (*p == '\r') {
 		strm.write(T("\\r"), 2);
 	    } else {
-		tchar oct[4] = {
+		const tchar oct[4] = {
 		    '\\',
 		    (tchar)('0' + (((uchar)*p >> 6) & 7)),
 		    (tchar)('0' + (((uchar)*p >> 3) & 7)),
