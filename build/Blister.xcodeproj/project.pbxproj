@@ -1181,10 +1181,10 @@
 					BUILD_BLISTERTLS,
 					BLISTER_TLS_AUTO,
 				);
-				"HEADER_SEARCH_PATHS[arch=arm64]" = "/opt/homebrew/opt/openssl@3/include";
-				"HEADER_SEARCH_PATHS[arch=x86_64]" = "/usr/local/opt/openssl@3/include";
-				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "/opt/homebrew/opt/openssl@3/lib";
-				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "/usr/local/opt/openssl@3/lib";
+				"HEADER_SEARCH_PATHS[arch=arm64]" = "/opt/homebrew/opt/openssl/include";
+				"HEADER_SEARCH_PATHS[arch=x86_64]" = "/usr/local/opt/openssl/include";
+				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "/opt/homebrew/opt/openssl/lib";
+				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "/usr/local/opt/openssl/lib";
 			};
 			name = Debug;
 		};
@@ -1196,10 +1196,10 @@
 					BUILD_BLISTERTLS,
 					BLISTER_TLS_AUTO,
 				);
-				"HEADER_SEARCH_PATHS[arch=arm64]" = "/opt/homebrew/opt/openssl@3/include";
-				"HEADER_SEARCH_PATHS[arch=x86_64]" = "/usr/local/opt/openssl@3/include";
-				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "/opt/homebrew/opt/openssl@3/lib";
-				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "/usr/local/opt/openssl@3/lib";
+				"HEADER_SEARCH_PATHS[arch=arm64]" = "/opt/homebrew/opt/openssl/include";
+				"HEADER_SEARCH_PATHS[arch=x86_64]" = "/usr/local/opt/openssl/include";
+				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "/opt/homebrew/opt/openssl/lib";
+				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "/usr/local/opt/openssl/lib";
 			};
 			name = Release;
 		};

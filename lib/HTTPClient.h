@@ -134,7 +134,7 @@ public:
     attrmap responses(void) const {
 	attrmap m;
 
-	for (const auto &[name, value] : reshdrs.all())
+	for (const auto [name, value] : reshdrs.all())
 	    m.emplace(name, value);
 	return m;
     }
@@ -283,7 +283,7 @@ public:
 
     friend tostream &operator <<(tostream &os, const HTTPClient &hc) {
 	os << hc.sts << '\n';
-	for (const auto &[key, value] : hc.responseviews())
+	for (const auto [key, value] : hc.responseviews())
 	    os << key << ": " << value << '\n';
 	os << astringtotstring(string_view(hc.data(), hc.sz)) << '\n';
 	return os;
