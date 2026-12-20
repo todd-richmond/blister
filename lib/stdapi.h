@@ -1506,7 +1506,7 @@ template<typename T>
 constexpr auto ascii_fold = [](T c) {
     using U = make_unsigned_t<T>;
 
-    return c | (T)((U)(c - 'A') <= (U)('Z' - 'A') ? 0x20 : 0);
+    return (T)(c | (T)((U)(c - 'A') <= (U)('Z' - 'A') ? 0x20 : 0));
 };
 constexpr auto unicode_fold = [](wchar c) {
     // towlower() to match wcsicmp; not constexpr so fold ASCII inline
