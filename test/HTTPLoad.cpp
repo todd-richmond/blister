@@ -178,7 +178,7 @@ bool HTTPLoad::exec(LoadCmd &lc, usec_t &io) {
     for (const auto &[key, value] : hdrs)
 	hc.header(key, value);
     if (!cmd.body)
-	return hc.cmd(cmd.method, path);
+	return hc.send(cmd.method, path);
     if (!ctype)
 	hc.header(T("content-type"), cmd.data.empty() ?
 	    T("application/octet-stream") :
@@ -189,7 +189,7 @@ bool HTTPLoad::exec(LoadCmd &lc, usec_t &io) {
 // -u sends the body chunked; an early reply ends the upload
 bool HTTPLoad::send(const HTTPCmd &cmd, const void *d, ulong len) {
     if (!chunksz)
-	return hc.cmd(cmd.method, path, d, len);
+	return hc.send(cmd.method, path, d, len);
     if (!hc.sendbegin(cmd.method, path))
 	return false;
     for (ulong off = 0; off < len; off += chunksz) {

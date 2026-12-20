@@ -30,8 +30,11 @@
  * Weighted servers for the client pools: smooth weighted round-robin over
  * servers that are up (all when none are) with exponential backoff after
  * failures. Keys under the refresh() section: servers =
- * host:port|unix:path[*weight],... pathprefix, minconnections, maxconnections,
- * connecttimeout and iotimeout (msec) and tls.enable. Clients record
+ * host:port|unix:path[*weight],... (a name's addresses split its weight),
+ * pathprefix, minconnections, maxconnections, connecttimeout, idletimeout and
+ * iotimeout (msec), tls.enable and proxy.url with
+ * proxy.user and proxy.pass: clients dial the proxy for TCP servers, which
+ * stay the request targets. A bad proxy.url keeps the old proxy. Clients record
  * http::connect(section) and http::<verb>(section) in dtiming
  */
 class ClientPool: nocopy {
@@ -86,8 +89,21 @@ public:
     bool refresh(const Config &c, const tchar *section) {
 	const tstring list(c.get(T("servers"), T(""), section));
 	const tstring path(c.get(T("pathprefix"), T(""), section));
+	const tstring purl(c.get(T("proxy.url"), T(""), section));
+	bool ok = true;
+	shared_ptr<const HTTPProxy> px;
 
+	if (!purl.empty()) {
+	    px = HTTPProxy::make(URL(purl.c_str()), c.get(T("proxy.user"), T(""),
+		section), c.get(T("proxy.pass"), T(""), section));
+	    if (!px) {
+		dlogw(Log::mod(T("pool")), Log::cmd(T("proxy")),
+		    Log::kv(T("invalid"), purl));
+		ok = false;
+	    }
+	}
 	cto = c.get(T("connecttimeout"), cto.load(), section);
+	ito = c.get(T("idletimeout"), ito.load(), section);
 	minconns = c.get(T("minconnections"), minconns.load(), section);
 	rto = c.get(T("iotimeout"), rto.load(), section);
 	{
@@ -99,14 +115,15 @@ public:
 		T(")");
 	    waitkey = id.empty() ? T("http::wait") : T("http::wait(") + id +
 		T(")");
+	    if (px || purl.empty())
+		proxy = std::move(px);
 	    tls.reset();
 	    if (c.exists(T("tls.enable"), section))
 		tls = c.get(T("tls.enable"), false, section);
 	    for (const auto &s : srvs)
 		retime(*s);
 	}
-	const bool ok = servers(list);
-
+	ok = servers(list) && ok;
 	refreshLimit(c, section);
 	return ok;
     }
@@ -163,10 +180,24 @@ protected:
 
     static constexpr uint MaxTries = 5;
 
+    static const Sockaddr &address(const shared_ptr<Server> &s) {
+	static const Sockaddr none;
+
+	return s ? s->addr : none;
+    }
+    // request faults that would fail the same on every server
+    static bool fatal(int err) {
+	return err == EFBIG || err == EINVAL || err == EOVERFLOW;
+    }
+    static bool retryable(uint sts) {
+	return sts == 408 || (sts >= 502 && sts <= 504);
+    }
+
     // caller holds lck
     template<class T> void configure(T &c, Server &s) const {
 	c.stats(s.stats);			// s outlives c's requests
 	c.timing(id);
+	c.proxy(proxyfor(s));
 	if constexpr (requires { c.tls(true); }) {
 	    if (tls.has_value())
 		c.tls(*tls);
@@ -192,6 +223,10 @@ protected:
 	    s.backoff = min(max(s.backoff * 2, first), most);
 	    s.down = now + s.backoff;
 	}
+    }
+    // caller holds lck; a unix socket server is not proxied
+    shared_ptr<const HTTPProxy> proxyfor(const Server &s) const {
+	return s.addr.proto() == Sockaddr::UNIX ? nullptr : proxy;
     }
     // caller holds lck; avail is the number of servers considered
     const shared_ptr<Server> *pick(uint &avail) const {
@@ -240,11 +275,12 @@ protected:
     // apply new timeouts to existing clients under lck
     virtual void retime(Server &s) { (void)s; }
 
-    atomic<uint> cto = 30 * 1000, minconns = 16, pending = 0;
+    atomic<uint> cto = 30 * 1000, ito = 30 * 1000, minconns = 16, pending = 0;
     atomic<uint64_t> retries = 0;
     atomic<uint> rto = 90 * 1000;
     tstring id, prefix;
     mutable SpinLock lck;
+    shared_ptr<const HTTPProxy> proxy;
     optional<bool> tls;
     vector<shared_ptr<Server>> srvs;
     tstring retrykey = T("http::retry"), waitkey = T("http::wait");
@@ -299,19 +335,23 @@ private:
 		Log::kv(T("host"), host));
 	    return false;
 	}
+	pos = out.size();
 	for (const auto &sa : sl)
 	    out.emplace_back(sa.val, weight);
+	for (auto &e : out | views::drop(pos))
+	    e.second /= (double)(out.size() - pos);
 	return true;
     }
 };
 
 /*
  * Blocking HTTP clients (C may be HTTPTLSClient) shared across threads.
- * Request leases a connection per request, retrying elsewhere after connect
- * failures and socket errors on idempotent methods. Up to minconnections
- * idle clients are kept per server. With maxconnections set, requests wait
- * for a leased client, recorded as http::wait(section). The pool must
- * outlive its Requests
+ * Request leases a connection until release() or the next request, retrying
+ * elsewhere after connect failures, and after socket errors and 408 or
+ * 502-504 replies on idempotent methods. Up to minconnections clients idle
+ * per server for at most idletimeout (0 never expires). With maxconnections
+ * set, requests wait for a leased client, recorded as http::wait(section).
+ * The pool must outlive its Requests
  */
 template<class C = HTTPClient>
 class HTTPClientPool: public ClientPool {
@@ -319,16 +359,19 @@ class HTTPClientPool: public ClientPool {
     public:
 	using Server::Server;
 
-	vector<unique_ptr<C>> idle;
+	vector<pair<unique_ptr<C>, usec_t>> idle;	// oldest first
     };
 
 public:
     class Request: ::nocopy {
     public:
 	explicit Request(HTTPClientPool &p): pool(p) {}
-	~Request() { done(); }
+	~Request() { release(); }
 
+	// server that last handled the request
+	const Sockaddr &address(void) const { return pool.address(conn); }
 	// response of the last request; nullptr if no server was available
+	// or after release()
 	C *client(void) const { return cl.get(); }
 	int err(void) const { return cl ? cl->err() : ESRCH; }
 	uint status(void) const { return cl ? cl->status() : 0; }
@@ -340,28 +383,28 @@ public:
 	}
 	void headers(tstring_view hdrs) { hstrm << hdrs; }
 
-	bool del(const tchar *path) { return send(T("DELETE"), true, path); }
-	bool get(const tchar *path) { return send(T("GET"), true, path); }
-	bool head(const tchar *path) { return send(T("HEAD"), true, path); }
-	bool options(const tchar *path) { return send(T("OPTIONS"), true, path); }
+	bool del(const tchar *path) { return send(T("DELETE"), path); }
+	bool get(const tchar *path) { return send(T("GET"), path); }
+	bool head(const tchar *path) { return send(T("HEAD"), path); }
+	bool options(const tchar *path) { return send(T("OPTIONS"), path); }
 	bool patch(const tchar *path, const void *data, ulong len) {
-	    return send(T("PATCH"), false, path, data, len);
+	    return send(T("PATCH"), path, data, len);
 	}
 	bool post(const tchar *path, const void *data, ulong len) {
-	    return send(T("POST"), false, path, data, len);
+	    return send(T("POST"), path, data, len);
 	}
 	bool put(const tchar *path, const void *data, ulong len) {
-	    return send(T("PUT"), true, path, data, len);
+	    return send(T("PUT"), path, data, len);
 	}
-    private:
-	void done(void) {
+	// return the client to the pool once its response is consumed
+	void release(void) {
 	    if (cl)
 		pool.giveback(*conn, std::move(cl));
 	}
-
-	bool send(tstring_view op, bool idem, const tchar *path,
-	    const void *data = nullptr, ulong datasz = 0) {
+	bool send(tstring_view op, const tchar *path, const void *data =
+	    nullptr, ulong datasz = 0) {
 	    const tstring_view hdrs(hstrm.str(), (size_t)hstrm.size());
+	    const bool idem = HTTPResponse::classify(op).idem;
 	    bool again = false, freeRetry = true, ok = false;
 
 	    pool.pending++;
@@ -371,7 +414,7 @@ public:
 
 		if (exchange(again, true))
 		    pool.retried();
-		done();
+		release();
 		if ((cl = pool.take(conn, pool.lease() ? begin : 0, target,
 		    exchange(path, nullptr))) == nullptr) {
 		    pool.unlease();
@@ -385,22 +428,19 @@ public:
 		}
 		cl->hdrbad |= hdrbad;
 		cl->headers(hdrs);
-		ok = cl->cmd(op, target.c_str(), data, datasz);
-		if (ok && cl->status() != 408) {
-		    if (cl->status() < 500)
+		ok = cl->send(op, target.c_str(), data, datasz);
+		if (ok ? !retryable(cl->status()) : fatal(cl->err())) {
+		    if (ok && cl->status() < 500)
 			pool.good(*conn);
 		    break;
 		}
-		ok = false;
-		if (cl->err() == EINVAL)
-		    break;
-		if (cl->err() && !reused)	// idle ones go stale
+		if (ok ? cl->status() != 408 : !reused)	// idle ones go stale
 		    pool.penalize(*conn);
 		if (!idem)
 		    break;
-		if (!(reused && cl->err() && exchange(freeRetry, false)))
+		if (!(reused && !ok && exchange(freeRetry, false)))
 		    tries++;
-		if (reused && cl->socket().open())
+		if (!ok && reused && cl->socket().open())
 		    cl->close();
 	    }
 	    pool.pending--;
@@ -409,6 +449,7 @@ public:
 	    return ok;
 	}
 
+    private:
 	unique_ptr<C> cl;
 	shared_ptr<Server> conn;
 	bool hdrbad = false;
@@ -416,8 +457,6 @@ public:
 	HTTPClientPool &pool;
 	tstring target;
     };
-
-    HTTPClientPool() = default;
 
 private:
     void connections(uint &nactive, uint &nidle) const override {
@@ -432,11 +471,12 @@ private:
     }
     void giveback(Server &s, unique_ptr<C> c) {
 	if (c->keepalive() && c->socket().open()) {
+	    const usec_t now = uticks();
 	    FastSpinLocker lkr(lck);
 	    auto &idle = static_cast<Conn &>(s).idle;
 
 	    if (s.active && idle.size() < minconns)
-		idle.push_back(std::move(c));
+		idle.emplace_back(std::move(c), now);
 	}
 	c = nullptr;
 	unlease();
@@ -460,6 +500,7 @@ private:
     unique_ptr<C> take(shared_ptr<Server> &sel, timing_t begin, tstring &target,
 	const tchar *path) {
 	shared_ptr<Server> old;
+	decltype(Conn::idle) stale;		// closed after lck
 	FastSpinLocker lkr(lck);
 	uint avail;
 	unique_ptr<C> c;
@@ -471,15 +512,31 @@ private:
 	    (target = prefix) += path;
 	if ((s = pick(avail)) == nullptr)
 	    return nullptr;
-	if (auto &idle = static_cast<Conn &>(**s).idle; !idle.empty()) {
-	    c = std::move(idle.back());
+	hold(sel, *s, old);
+
+	auto &idle = static_cast<Conn &>(**s).idle;
+
+	if (!idle.empty()) {
+	    const usec_t life = (usec_t)ito * 1000, now = uticks();
+	    const auto it = ranges::find_if(idle.begin() + (ptrdiff_t)(
+		idle.size() - min<size_t>(idle.size(), minconns)), idle.end(),
+		[life, now](const auto &e) {
+		    return !life || e.second + life > now;
+		});
+
+	    stale.insert(stale.end(), make_move_iterator(idle.begin()),
+		make_move_iterator(it));
+	    idle.erase(idle.begin(), it);
+	}
+	if (!idle.empty()) {
+	    c = std::move(idle.back().first);
 	    idle.pop_back();
+	    c->proxy(proxyfor(**s));		// may differ since leased
 	} else {
 	    c = make_unique<C>();
 	    configure(*c, **s);
-	    c->timeout(rto, rto);
 	}
-	hold(sel, *s, old);
+	c->timeout(rto, rto);
 	return c;
     }
     // decrement before reading maxconns so a waiter that saw a new limit
@@ -503,10 +560,6 @@ private:
 	if (old && (!limit || limit > old))
 	    cv.broadcast();
     }
-    void retime(Server &s) override {
-	for (const auto &c : static_cast<Conn &>(s).idle)
-	    c->timeout(rto, rto);
-    }
 
     atomic<uint> busy = 0;		// leased clients
     mutable Lock clck;
@@ -517,8 +570,9 @@ private:
 /*
  * Pipelining clients (C may be AsyncHTTPTLSClient) spread over weighted
  * servers, adding connections while all are busy up to minconnections in
- * total. Failed requests retry on other servers. The pool must outlive its
- * Requests, which must not be destroyed in flight
+ * total. Socket errors and 408 or 502-504 replies retry on other servers if
+ * replayable. The pool must outlive its Requests, which must not be destroyed
+ * in flight
  */
 template<class C = AsyncHTTPClient>
 class AsyncHTTPClientPool: public ClientPool {
@@ -542,11 +596,7 @@ public:
 	    AsyncHTTPClient::Request(parent), pool(p) {}
 
 	// server that last handled the request
-	const Sockaddr &address(void) const {
-	    static const Sockaddr none;
-
-	    return conn ? conn->addr : none;
-	}
+	const Sockaddr &address(void) const { return pool.address(conn); }
 
 	void del(DispatchCallback cb, const tchar *path) {
 	    send(cb, T("DELETE"), path);
@@ -579,6 +629,7 @@ public:
 	    ntries++;
 	    ucaller = cb;
 	    penalize();
+	    pool.retried();
 	    start();
 	    return true;
 	}
@@ -645,7 +696,7 @@ public:
 		    Log::mod(T("http")), Log::kv(T("server"), conn->addr.ipstr()),
 		    Log::status(sts));
 	    }
-	    if ((sockerr && sockerr != EINVAL) || sts == 408) {
+	    if (sockerr ? !fatal(sockerr) : retryable(sts)) {
 		penalize();
 		if (replayable() && ++ntries < MaxTries && dispatch(nullptr,
 		    true))
@@ -722,8 +773,10 @@ private:
 	return new Conn(sa);
     }
     void retime(Server &s) override {
-	for (C *c : static_cast<Conn &>(s).clients)
+	for (C *c : static_cast<Conn &>(s).clients) {
 	    c->timeout(cto, rto);
+	    c->proxy(proxyfor(s));
+	}
     }
 
     Dispatcher &dsp;

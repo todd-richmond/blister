@@ -38,8 +38,11 @@ public:
     friend auto operator <=>(const URL &a, const URL &b) = default;
 
     const tstring &host(void) const { return hoststr; }
+    const tstring &pass(void) const { return passstr; }
     const tstring &prot(void) const { return protstr; }
     ushort port(void) const { return portnum; }
+    const tstring &user(void) const { return userstr; }
+    // without user and pass
     tstring fullpath(void) const;
     // path and query are stored escaped
     tstring path(void) const {
@@ -60,6 +63,8 @@ public:
 	return rquery.empty() ? rpath : rpath + T("?") + rquery;
     }
     bool set(const tchar *url);
+    // percent-encode all but RFC 3986 unreserved and safe characters
+    static tstring escape(tstring_view str, tstring_view safe = {});
     // in place decode returning the new length
     static size_t unescape(tchar *str, bool plus = true);
 #ifdef UNICODE
@@ -68,17 +73,30 @@ public:
     static void unescape(tstring &str, bool plus = true);
 
 private:
-    tstring hoststr, protstr, rpath = T("/"), rquery;
+    tstring hoststr, passstr, protstr, rpath = T("/"), rquery, userstr;
     ushort portnum = 80;
 
     template<class C> static size_t decode(C *str, bool plus);
 };
 
+/*
+ * HTTP forward proxy dialed in place of the origin: plain http requests are
+ * sent in absolute form and TLS ones through a CONNECT tunnel. For TCP origins
+ * only
+ */
+struct BLISTER HTTPProxy {
+    // null unless url is http with a resolvable host; Basic user:pass
+    // credentials, from url when user is empty, unless that is empty too
+    static shared_ptr<const HTTPProxy> make(const URL &url, tstring_view user =
+	{}, tstring_view pass = {});
+
+    Sockaddr addr;
+    string auth;			// Proxy-Authorization value
+};
+
 // response headers in one reused buffer: too few to need hashing
 class DLL_LOCAL HTTPHeaders {
 public:
-    using attrmap = unordered_multimap<tstring, tstring, strihash, strieq>;
-
     void add(string_view hdr);
     // views into the buffer, valid until the next request
     auto all(void) const {
@@ -119,8 +137,6 @@ class HTTPParser;
 // request headers and response state shared by the blocking and async clients
 class BLISTER HTTPResponse: nocopy {
 public:
-    using attrmap = HTTPHeaders::attrmap;
-
     const char *data(void) const { return result ? result : ""; }
     int err(void) const { return sockerr; }
     tstring errstr(void) const {
@@ -131,15 +147,8 @@ public:
     const tchar *response(tstring_view name) const {
 	return reshdrs.find(name);
     }
-    attrmap responses(void) const {
-	attrmap m;
-
-	for (const auto [name, value] : reshdrs.all())
-	    m.emplace(name, value);
-	return m;
-    }
-    // Borrowed until the next request or reset.
-    auto responseviews(void) const { return reshdrs.all(); }
+    // borrowed until the next request or reset
+    auto responses(void) const { return reshdrs.all(); }
 
     // a control character in hdr or val fails the next request with EINVAL
     template<typename C>
@@ -163,9 +172,17 @@ protected:
     bool buildreq(string &out, tstring_view op, const tchar *path,
 	string_view host, bool keep, bool length, const void *data,
 	ulong &datasz);
+    // host:port of a CONNECT target
+    static string authority(const tstring &host, uint port);
+    static string authority(const Sockaddr &sa);
+    // http://host/path for a request through a proxy; "*" stays as is
+    static tstring absuri(string_view host, const tchar *path);
     static Method classify(tstring_view op);
+    static string connectreq(string_view authority, const HTTPProxy &p);
     static string hosthdr(const Sockaddr &sa);
     static string hosthdr(const tstring &name, const URL &url);
+    // A-label for DNS, Host and SNI; empty if invalid
+    static tstring hostname(const URL &url);
     // server_address label: requested DNS name, else the IP
     static string metrichost(const Sockaddr &sa);
     static void timingkey(tstring &out, string_view verb, tstring_view id);
@@ -192,7 +209,7 @@ private:
     template<class S>
     friend class HTTPParser;
 
-    enum class Body: uchar { Bad, None, Length, Chunked, Eof };
+    enum class Body: uchar { Bad, Big, None, Length, Chunked, Eof };
 
     static Body framing(const HTTPHeaders &hdrs, uint sts, bool head,
 	bool http11, bool &keep, ulong &len);
@@ -283,7 +300,7 @@ public:
 
     friend tostream &operator <<(tostream &os, const HTTPClient &hc) {
 	os << hc.sts << '\n';
-	for (const auto [key, value] : hc.responseviews())
+	for (const auto [key, value] : hc.responses())
 	    os << key << ": " << value << '\n';
 	os << astringtotstring(string_view(hc.data(), hc.sz)) << '\n';
 	return os;
@@ -296,18 +313,20 @@ public:
     uint wtimeout(void) const { return wto; }
 
     bool close(void);
-    bool connect(const Sockaddr &sa, bool keepalive = false, uint timeout =
-	SOCK_INFINITE);
-    // shares the caller's fd
-    bool connect(Socket &s, bool keepalive = false);
-    bool connect(const tchar *host, ushort port = 80, bool keepalive = false,
+    bool connect(const Sockaddr &sa, bool keepalive = true, uint timeout =
+	SOCK_INFINITE) {
+	https = false;
+	return dial(sa, keepalive, timeout);
+    }
+    // takes over the caller's fd: close() and failed requests close it
+    bool connect(Socket &s, bool keepalive = true);
+    bool connect(const tchar *host, ushort port = 80, bool keepalive = true,
 	uint timeout = SOCK_INFINITE) {
 	return connect(Sockaddr(host, port), keepalive, timeout);
     }
-    bool cmd(tstring_view cmd, const tchar *path, const void *data = nullptr,
-	ulong len = 0, const msghdr *msgh = nullptr) {
-	return send(cmd, path, data, len, msgh);
-    }
+    // Host and TLS from url; an https url needs TLS (EPROTONOSUPPORT)
+    bool connect(const URL &url, bool keepalive = true, uint timeout =
+	SOCK_INFINITE);
     bool del(const tchar *path) { return send(T("DELETE"), path); }
     bool get(const tchar *path) { return send(T("GET"), path); }
     bool head(const tchar *path) { return send(T("HEAD"), path); }
@@ -322,10 +341,14 @@ public:
 	const msghdr *msgh = nullptr) {
 	return send(T("POST"), path, data, len, msgh);
     }
+    // for later connects; null dials the origin
+    void proxy(shared_ptr<const HTTPProxy> p) { prox = std::move(p); }
     bool put(const tchar *path, const void *data, ulong len,
 	const msghdr *msgh = nullptr) {
 	return send(T("PUT"), path, data, len, msgh);
     }
+    bool send(tstring_view op, const tchar *path, const void *data = nullptr,
+	ulong datasz = 0, const msghdr *msgh = nullptr);
     // record requests in s instead of this client's metrics()
     void stats(PrometheusHTTPStats &s) { sink = &s; }
     void timeout(uint r, uint w = SOCK_INFINITE) {
@@ -359,7 +382,9 @@ protected:
     Sockaddr addr;
     uint cto = SOCK_INFINITE;
     string hostval;
+    bool https = false;			// connected by an https URL
     bool ka = true;
+    shared_ptr<const HTTPProxy> prox;
     string req;
     uint rto = 90 * 1000;
     Socket sock;
@@ -367,22 +392,34 @@ protected:
     bool streaming = false;
     uint wto = 60 * 1000;
 
+    // plain http through a proxy is sent in absolute form
+    bool absolute(void) const {
+	return prox && !shared && !wantstls() && !sock.layer();
+    }
     // after each connect, such as to start TLS
     virtual bool onconnect(void) { return true; }
-    bool send(tstring_view op, const tchar *path, const void *data = nullptr,
-	ulong datasz = 0, const msghdr *msgh = nullptr);
+    bool proxied(void) const { return prox && !shared; }
     // socket options and an empty parser for a new connection
     void setup(void);
+    // CONNECT to the origin through the proxy before TLS
+    bool tunnel(void);
+    // connects with TLS
+    virtual bool wantstls(void) const { return false; }
 
 private:
     using Step = HTTPParser<Socket>::Step;
 
+    // connect() keeping https for reconnects
+    bool dial(const Sockaddr &sa, bool keepalive, uint timeout);
     Step receive(bool head, bool &keep);
     void sendfail(void);
     void setpeer(const Sockaddr &sa);
+    // path, or its absolute form through a proxy with abs as storage
+    const tchar *target(tstring &abs, const tchar *path);
     // begin: after any connect, for dtiming; start: for metrics
     void timed(timing_t begin, timing_t start, ullong reqsz);
-    bool transmit(const void *data, ulong datasz, size_t &off);
+    bool transmit(string_view hdr, const void *data, ulong datasz,
+	size_t &off);
 
     tstring ckey = T("http::connect");
     PrometheusHTTPStats own;
@@ -439,9 +476,8 @@ public:
 	void set_logprefix(const tchar *prefix) { logprefix = prefix; }
 
     protected:
-	// grow result to newsize keeping keepsize bytes of old
-	virtual void result_grow(DispatchCallback cb, char *old, uint keepsize,
-	    uint newsize);
+	// realloc result to newcap keeping sz bytes, then cb
+	virtual void result_grow(DispatchCallback cb, ulong newcap);
 
 	ulong bodyprogress(void) const {
 	    const size_t headersz = req.size() -
@@ -453,8 +489,6 @@ public:
 	    tstring_view op, const tchar *path, const void *data, ulong datasz);
 	void queue(void) { client->submit(*this); }
 	bool replayable(void) const { return idem || (!written && !uncertain); }
-	bool setup(DispatchCallback cb, AsyncHTTPClient &client,
-	    tstring_view op, const tchar *path, const void *data, ulong datasz);
 	ulong unsent(void) const {
 	    return (ulong)req.size() + datasz - written;
 	}
@@ -503,6 +537,9 @@ public:
     // http_client_* series labeled server_address and server_port
     void metrics(PrometheusWriter &w) const;
     uint numPending(void) const { return pending - 1; }
+    // for later connects; null dials the origin. Requests sent as the proxy
+    // changes can fail and be retried
+    void proxy(shared_ptr<const HTTPProxy> p) { prox = std::move(p); }
     // record requests in s instead of this client's metrics(); not after the
     // first request
     void stats(PrometheusHTTPStats &s) { sink = &s; }
@@ -527,10 +564,18 @@ public:
 protected:
     // install a layer such as TLS on each new connection before its handshake
     virtual bool onconnect(Socket &s) { (void)s; return true; }
+    // connects with TLS
+    virtual bool wantstls(void) const { return false; }
 
     Sockaddr addr;
 
 private:
+    // CONNECT response
+    class Reply: public HTTPResponse {
+    public:
+	bool grow(ulong newcap) { return resize(newcap); }
+    };
+
     class IOSocket: public DispatchClientSocket {
     public:
 	IOSocket(Dispatcher &d, AsyncHTTPClient &c): DispatchClientSocket(d),
@@ -571,6 +616,10 @@ private:
     enum State: uchar { Closed, Connecting, Open };
     using Step = HTTPParser<IOSocket>::Step;
 
+    // the proxy if plain http is sent through it in absolute form
+    shared_ptr<const HTTPProxy> absolute(void) const {
+	return wantstls() ? nullptr : prox.load();
+    }
     Flow bad(int err);
     Flow finish(Request &r);
     Flow readall(void);
@@ -590,8 +639,10 @@ private:
     void shake(void);
     size_t sent(Request &r, size_t n);
     void submit(Request &r);
-    // A-label for DNS, Host and SNI; empty if invalid
-    static tstring hostname(const URL &url);
+    void tunnel(void);
+    void tunneled(void);
+    // TLS if wanted, then requests
+    void upgrade(void);
 
     const tstring name;
     const string host;
@@ -609,6 +660,8 @@ private:
     HTTPParser<IOSocket> parser;
     atomic<uint> pending = 1;
     ushort port = 0;
+    atomic<shared_ptr<const HTTPProxy>> prox;
+    unique_ptr<Reply> reply;
     tstring rkey = T("http::retry");
     deque<Request *> rq;
     atomic<uint> rto = 90 * 1000;
@@ -616,6 +669,8 @@ private:
     IOSocket &sock;
     atomic<State> state = Closed;
     tstring tid, vkey, wkey = T("http::wait");
+    bool tunneling = false;		// CONNECT sent, awaiting the reply
+    shared_ptr<const HTTPProxy> via;	// proxy of the current connection
     deque<Request *> wq;
 };
 

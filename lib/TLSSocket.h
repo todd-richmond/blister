@@ -101,8 +101,8 @@ private:
 };
 
 /*
- * HTTPClient that connects with TLS when tls(true) or, if unset, to port 443
- * or 8443, or upgrades a connection with starttls()
+ * HTTPClient that connects with TLS when tls(true) or, if unset, to an https
+ * URL or port 443 or 8443, or upgrades a connection with starttls()
  */
 class BLISTERTLS HTTPTLSClient: public HTTPClient {
 public:
@@ -117,8 +117,11 @@ public:
 
 protected:
     bool onconnect(void) override {
-	return !implicit.value_or(addr.port() == 443 || addr.port() == 8443) ||
-	    starttls();
+	return !wantstls() || ((!proxied() || tunnel()) && starttls());
+    }
+    bool wantstls(void) const override {
+	return implicit.value_or(https || addr.port() == 443 ||
+	    addr.port() == 8443);
     }
 
 private:
@@ -148,8 +151,10 @@ public:
 
 protected:
     bool onconnect(Socket &s) override {
-	return !implicit.value_or(addr.port() == 443 || addr.port() == 8443) ||
-	    tctx.layer(s, TLSContext::sni(addr).c_str());
+	return !wantstls() || tctx.layer(s, TLSContext::sni(addr).c_str());
+    }
+    bool wantstls(void) const override {
+	return implicit.value_or(addr.port() == 443 || addr.port() == 8443);
     }
 
 private:

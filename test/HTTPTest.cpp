@@ -236,11 +236,193 @@ static void check(bool ok,
     }
 }
 
+/*
+ * Forward proxy to origin that records request heads. Each request needs
+ * user:pass: plain ones are relayed in origin form, CONNECT is tunneled
+ */
+class TestProxy {
+public:
+    explicit TestProxy(const Sockaddr &o): origin(o) {}
+    ~TestProxy() { stop(); }
+
+    const Sockaddr &address(void) const { return bound; }
+    vector<string> heads(void) {
+	const Locker lkr(mtx);
+
+	return seen;
+    }
+    bool start(void) {
+	Sockaddr sa(T("127.0.0.1"), (ushort)0, Sockaddr::TCP);
+
+	if (!lsock.listen(sa) || !lsock.sockname(bound))
+	    return false;
+	acceptor = thread([this] { run(); });
+	return true;
+    }
+    void stop(void) {
+	if (!acceptor.joinable())
+	    return;
+	done = true;
+
+	Socket wake;
+
+	(void)wake.connect(bound);
+	acceptor.join();
+	for (auto &t : conns)
+	    t.join();
+    }
+
+private:
+    static constexpr string_view crlf2 = "\r\n\r\n";
+
+    static size_t bodylen(const string &head) {
+	string low(head);
+
+	ranges::transform(low, low.begin(), [](char c) {
+	    return (char)tolower((uchar)c);
+	});
+
+	const size_t pos = low.find("\r\ncontent-length:");
+
+	return pos == low.npos ? 0 : (size_t)atoll(low.c_str() + pos + 17);
+    }
+    static void pump(Socket &from, Socket &to) {
+	char buf[4096];
+	int n;
+
+	while ((n = from.read(buf, sizeof (buf))) > 0 && sendall(to, buf,
+	    (size_t)n))
+	    continue;
+	// both directions share each Socket: avoid its unsynchronized error
+#ifdef _WIN32
+	::shutdown(to.fd(), SD_SEND);
+#else
+	::shutdown(to.fd(), SHUT_WR);
+#endif
+    }
+    static bool readhead(Socket &s, string &buf, string &head) {
+	size_t pos;
+
+	while ((pos = buf.find(crlf2)) == buf.npos) {
+	    char tmp[4096];
+	    const int n = s.read(tmp, sizeof (tmp));
+
+	    if (n <= 0)
+		return false;
+	    buf.append(tmp, (size_t)n);
+	}
+	head = buf.substr(0, pos + crlf2.size());
+	buf.erase(0, head.size());
+	return true;
+    }
+    static bool relaybody(Socket &from, Socket &to, string &buf, size_t len) {
+	const size_t have = min(len, buf.size());
+
+	if (!sendall(to, buf.data(), have))
+	    return false;
+	buf.erase(0, have);
+	for (len -= have; len; ) {
+	    char tmp[4096];
+	    const int n = from.read(tmp, (uint)min(len, sizeof (tmp)));
+
+	    if (n <= 0 || !sendall(to, tmp, (size_t)n))
+		return false;
+	    len -= (size_t)n;
+	}
+	return true;
+    }
+    static bool sendall(Socket &s, const char *p, size_t n) {
+	while (n) {
+	    const int w = s.write(p, (uint)n);
+
+	    if (w <= 0)
+		return false;
+	    p += w;
+	    n -= (size_t)w;
+	}
+	return true;
+    }
+
+    void run(void) {
+	for (;;) {
+	    Socket c;
+
+	    if (!lsock.accept(c) || done)
+		return;
+	    c.rtimeout(5000);
+	    conns.emplace_back([this, s = std::move(c)]() mutable {
+		serve(s);
+	    });
+	}
+    }
+    void serve(Socket &c) {
+	static constexpr string_view deny = "HTTP/1.1 407 Proxy Authentication "
+	    "Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+	static constexpr string_view ok =
+	    "HTTP/1.1 200 Connection established\r\n\r\n";
+	string cbuf, obuf;
+	Socket o;
+
+	for (string head, rhead; readhead(c, cbuf, head); ) {
+	    {
+		const Locker lkr(mtx);
+
+		seen.push_back(head);
+	    }
+	    if (!head.contains("\r\nProxy-Authorization: Basic "
+		"dXNlcjpwYXNz\r\n")) {
+		(void)sendall(c, deny.data(), deny.size());
+		return;
+	    }
+	    if (!o.open()) {
+		if (!o.connect(origin))
+		    return;
+		o.rtimeout(5000);
+	    }
+	    if (head.starts_with("CONNECT ")) {
+		if (!sendall(c, ok.data(), ok.size()))
+		    return;
+
+		thread t([&] { pump(o, c); });
+
+		pump(c, o);
+		t.join();
+		return;
+	    }
+
+	    // GET http://host/path HTTP/1.1 to GET /path HTTP/1.1
+	    const size_t sp1 = head.find(' '), sp2 = head.find(' ', sp1 + 1);
+	    const size_t slash = head.find('/', head.find("//", sp1) + 2);
+
+	    if (slash == head.npos || slash > sp2)
+		return;
+	    head.erase(sp1 + 1, slash - sp1 - 1);
+	    if (!sendall(o, head.data(), head.size()) ||
+		!relaybody(c, o, cbuf, bodylen(head)) ||
+		!readhead(o, obuf, rhead) ||
+		!sendall(c, rhead.data(), rhead.size()) ||
+		!relaybody(o, c, obuf, bodylen(rhead)))
+		return;
+	}
+    }
+
+    atomic_bool done = false;
+    thread acceptor;
+    Sockaddr bound;
+    vector<thread> conns;
+    Socket lsock;
+    Lock mtx;
+    const Sockaddr origin;
+    vector<string> seen;
+};
+
 // one URL fetched through the Resolver; get() blocks the caller
 class Probe: public DispatchObj {
 public:
     Probe(HTTPTest &ht, Resolver &r, const tstring &url): DispatchObj(ht),
 	client(*this, r, URL(url.c_str())), cv(mtx), req(*this) {}
+
+    void proxy(shared_ptr<const HTTPProxy> p) { client.proxy(std::move(p)); }
 
     bool get(void) {
 	req.send({ *this, done }, client, T("GET"), T("/"));
@@ -409,6 +591,136 @@ static void pooltest(HTTPTest &ht, Config &cfg, const Sockaddr &live,
     }
 }
 
+// every client type reaches live through a proxy: absolute form for http and
+// CONNECT for TLS; wrong credentials get 407
+static void proxytest(HTTPTest &ht, Config &cfg, Resolver &res,
+    vector<unique_ptr<Probe>> &kept, const Sockaddr &live, bool secure) {
+    using A = AsyncHTTPTLSClient;
+    using S = HTTPTLSClient;
+    TestProxy px(live);
+    const tchar *sect = T("proxypool");
+
+    if (!px.start()) {
+	check(false);
+	return;
+    }
+
+    const string port(to_string((uint)live.port()));
+    const string want(tstringtoastring(live.ipstr()));
+    const string named("local.test:" + port);
+    const tstring purl(astringtotstring(format("http://127.0.0.1:{}",
+	px.address().port())));
+    const URL proxyurl(purl.c_str());
+    const auto goodpx = HTTPProxy::make(proxyurl, T("user"), T("pass"));
+    const auto badpx = HTTPProxy::make(proxyurl, T("user"), T("nope"));
+    const auto line = [&](const string &host) {
+	return secure ? "CONNECT " + host + " HTTP/1.1\r\n" : "GET http://" +
+	    host + "/ HTTP/1.1\r\n";
+    };
+    const auto last = [&](const string &host) {
+	const auto h = px.heads();
+
+	return !h.empty() && h.back().starts_with(line(host)) &&
+	    h.back().contains("\r\nProxy-Authorization: Basic "
+	    "dXNlcjpwYXNz\r\n");
+    };
+
+    check(goodpx && badpx && !HTTPProxy::make(URL(T("ftp://localhost:21")),
+	T("")) && !HTTPProxy::make(URL(T("https://localhost:21"))));
+    {
+	S c, d;
+
+	c.tls(secure);
+	c.proxy(goodpx);
+	check(c.connect(live, true) && c.get(T("/")) && c.status() == 200 &&
+	    string_view(c.data(), c.size()) == want && last(want));
+	d.tls(secure);
+	d.proxy(badpx);
+	if (secure) {
+	    check(!d.connect(live, true) && d.status() == 407 &&
+		d.err() == EACCES);
+	} else {
+	    check(d.connect(live, true) && d.get(T("/")) && d.status() == 407);
+	}
+	// reconnects within a request must not lose it to the CONNECT
+	c.close();
+	check(c.get(T("/")) && c.status() == 200 &&
+	    string_view(c.data(), c.size()) == want && last(want));
+	c.close();
+	check(!secure || (c.sendbegin(T("POST"), T("/")) &&	// relays only
+	    c.sendchunk("body", 4) && c.sendend() && c.status() == 200 &&
+	    last(want)));					// tunnels
+    }
+    check(HTTPProxy::make(URL((T("http://user:pass@") + purl.substr(7))
+	.c_str()))->auth == goodpx->auth);
+    for (const auto &[px2, e] : {pair(goodpx, 0), pair(badpx, secure ?
+	EACCES : 0)}) {
+	const tstring url(astringtotstring(string(secure ? "https" : "http") +
+	    "://" + named + "/"));
+	const auto &p = kept.emplace_back(make_unique<Probe>(ht, res, url));
+	const auto &r = p->result();
+
+	p->proxy(px2);
+	check(p->get() && r.err() == e);
+	if (px2 == goodpx) {
+	    check(r.status() == 200 && string_view(r.data(), r.size()) ==
+		named && last(named));
+	} else if (!secure) {
+	    check(r.status() == 407);
+	}
+    }
+    cfg.set(T("servers"), live.ipstr().c_str(), sect);
+    cfg.set(T("proxy.url"), purl.c_str(), sect);
+    cfg.set(T("proxy.user"), T("user"), sect);
+    cfg.set(T("proxy.pass"), T("pass"), sect);
+    cfg.set(T("tls.enable"), secure, sect);
+    {
+	auto apool = make_unique<AsyncHTTPClientPool<A>>(ht);
+	auto spool = make_unique<HTTPClientPool<S>>();
+	auto pp = make_unique<PoolProbe<A>>(ht, *apool);
+	const auto &r = pp->result();
+	size_t seen;
+	string sbody;
+	// a pool refresh reaches idle clients, so the request is not kept
+	const auto fetch = [&](uint sts) {
+	    HTTPClientPool<S>::Request sr(*spool);
+	    const bool ok = pp->get() && r.status() == sts && sr.get(T("/")) &&
+		sr.status() == sts;
+
+	    sbody.assign(ok ? sr.client()->data() : "", ok ? sr.client()->size() :
+		0);
+	    return ok;
+	};
+
+	check(apool->refresh(sect) && spool->refresh(cfg, sect));
+	check(fetch(200) && string_view(r.data(), r.size()) == want &&
+	    sbody == want && last(want));
+	if (!secure) {		// live connections use the new credentials
+	    cfg.set(T("proxy.pass"), T("nope"), sect);
+	    check(apool->refresh(sect) && spool->refresh(cfg, sect) &&
+		fetch(407));
+	    cfg.set(T("proxy.pass"), T("pass"), sect);
+	    check(apool->refresh(sect) && spool->refresh(cfg, sect) &&
+		fetch(200));
+	}
+	seen = px.heads().size();
+	cfg.set(T("proxy.url"), T("ftp://localhost:21"), sect);
+	check(!apool->refresh(sect) && !spool->refresh(cfg, sect) &&
+	    fetch(200) && (secure || px.heads().size() == seen + 2));
+    }
+    {
+	HTTPClientPool<S> direct;
+	const size_t seen = px.heads().size();
+
+	cfg.set(T("proxy.url"), T(""), sect);
+	check(direct.refresh(cfg, sect));
+
+	HTTPClientPool<S>::Request dr(direct);
+
+	check(dr.get(T("/")) && dr.status() == 200 && px.heads().size() == seen);
+    }
+}
+
 static void standalone(const Sockaddr &live, const Sockaddr &local) {
     HTTPClient a, b;
     Socket peer, reserved;
@@ -417,10 +729,10 @@ static void standalone(const Sockaddr &live, const Sockaddr &local) {
     constexpr string_view family = "# TYPE http_client_requests counter\n";
 
     check(a.connect(live, true) && a.get(T("/")));
-    const auto saved = a.responses();
+    const tchar *ctype = a.response(T("Content-Type"));
+    const tstring saved(ctype ? ctype : T(""));
 
-    check(a.post(T("/"), "body", 4) && saved.contains(T("Content-Type")) &&
-	saved.find(T("Content-Type"))->second == T("text/plain") &&
+    check(a.post(T("/"), "body", 4) && saved == T("text/plain") &&
 	a.response(T("Content-Type")) &&
 	tstring_view(a.response(T("Content-Type"))) ==
 	T("application/octet-stream"));
@@ -451,6 +763,151 @@ static void standalone(const Sockaddr &live, const Sockaddr &local) {
     }
 }
 
+static void urltest(void) {
+    const URL u(T("http://us%40er:p%3Ass@[::1]:8080/a%20b?x=1#frag"));
+    const URL v(T("http://user@proxy:3128/a@b"));
+    const tstring raw(T("a b/c~\u00e9")), esc(URL::escape(raw, T("/")));
+    tstring dec(esc);
+
+    check(u.user() == T("us@er") && u.pass() == T("p:ss") &&
+	u.host() == T("::1") && u.port() == 8080 && u.path() == T("/a b") &&
+	u.fullpath() == T("http://[::1]:8080/a%20b?x=1"));
+    check(v.user() == T("user") && v.pass().empty() && v.host() ==
+	T("proxy") && v.port() == 3128 && v.rawpath() == T("/a@b"));
+    URL::unescape(dec, false);
+    check(esc == T("a%20b/c~%C3%A9") && dec == raw &&
+	URL::escape(T("a/b+c")) == T("a%2Fb%2Bc"));
+}
+
+// oversized Content-Length and chunk sizes fail with EFBIG
+static void bigtest(void) {
+    static constexpr string_view replies[] = {
+	"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20000000\r\n"
+    };
+    Sockaddr sa(T("127.0.0.1"), (ushort)0, Sockaddr::TCP), bound;
+    Socket ls;
+
+    check(ls.listen(sa) && ls.sockname(bound));
+    for (const auto reply : replies) {
+	HTTPClient hc;
+	thread peer([&ls, reply] {
+	    char buf[1024];
+	    Socket s;
+
+	    if (ls.accept(s) && s.read(buf, sizeof (buf)) > 0)
+		(void)s.write(reply.data(), (uint)reply.size());
+	});
+
+	check(hc.connect(bound) && !hc.get(T("/")) && hc.err() == EFBIG);
+	peer.join();
+    }
+}
+
+// pools retry 503 only for idempotent methods, don't retry EFBIG, expire
+// idle clients and split a name's weight over its addresses
+static void retrytest(HTTPTest &ht, Config &cfg) {
+    static constexpr string_view busy =
+	"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n";
+    static constexpr string_view big =
+	"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n";
+    static constexpr string_view replies[] = { busy,
+	"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", big, busy,
+	"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb", busy, big,
+	"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nc",
+	"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nd"
+    };
+    class Weights: public HTTPClientPool<> {
+    public:
+	double total(void) const {
+	    double t = 0;
+
+	    for (const auto &s : srvs)
+		t += s->weight;
+	    return t;
+	}
+    };
+    Sockaddr sa(T("127.0.0.1"), (ushort)0, Sockaddr::TCP), bound;
+    Socket ls;
+    atomic<uint> accepts = 0;
+    Weights w;
+
+    check(w.servers(T("localhost:1*3")) && w.total() > 2.999 &&
+	w.total() < 3.001);
+    check(ls.listen(sa) && ls.sockname(bound));
+    cfg.set(T("servers"), bound.ipstr().c_str(), T("retry"));
+    cfg.set(T("maxconnections"), 1U, T("retry"));
+
+    thread peer([&ls, &accepts] {
+	char buf[4096];
+	size_t next = 0;
+
+	while (next < size(replies)) {
+	    Socket s;
+
+	    if (!ls.accept(s))
+		return;
+	    accepts++;
+	    while (next < size(replies) && s.read(buf, sizeof (buf)) > 0) {
+		(void)s.write(replies[next].data(),
+		    (uint)replies[next].size());
+		next++;
+	    }
+	}
+    });
+
+    {
+	AsyncHTTPClientPool<AsyncHTTPClient> apool(ht);
+	auto pp = make_unique<PoolProbe<AsyncHTTPClient>>(ht, apool);
+	const auto &r = pp->result();
+
+	check(apool.refresh(T("retry")));
+	check(pp->get() && r.status() == 200 && string_view(r.data(),
+	    r.size()) == "a");
+	check(pp->get() && r.err() == EFBIG);
+    }
+    {
+	HTTPClientPool<> spool;
+	HTTPClientPool<>::Request r1(spool), r2(spool);
+
+	check(spool.refresh(cfg, T("retry")));
+	check(r1.get(T("/")) && r1.status() == 200 && r1.address() ==
+	    bound && string_view(r1.client()->data(), r1.client()->size()) ==
+	    "b");
+	check(r1.post(T("/"), "x", 1) && r1.status() == 503);
+	check(!r1.get(T("/")) && r1.err() == EFBIG);
+	cfg.set(T("idletimeout"), 1U, T("retry"));
+	check(spool.refresh(cfg, T("retry")));
+	check(r1.get(T("/")) && string_view(r1.client()->data(),
+	    r1.client()->size()) == "c" && accepts == 3);
+	r1.release();		// else r2 waits for maxconnections
+	check(!r1.client());
+	msleep(20);
+	check(r2.get(T("/")) && string_view(r2.client()->data(),
+	    r2.client()->size()) == "d" && accepts == 4);
+    }
+    peer.join();
+}
+
+// connect(URL) picks TLS from the scheme and Host from the URL
+static void urlconnect(const Sockaddr &live, bool secure) {
+    const tstring port(astringtotstring(to_string((uint)live.port())));
+    const URL http((T("http://127.0.0.1:") + port + T("/")).c_str());
+    const URL https((T("https://127.0.0.1:") + port + T("/")).c_str());
+    const string want("127.0.0.1:" + to_string((uint)live.port()));
+    HTTPClient plain;
+    HTTPTLSClient tlsc;
+
+    check(!plain.connect(https) && plain.err() == EPROTONOSUPPORT);
+    if (secure) {
+	check(tlsc.connect(https) && tlsc.secure() && tlsc.get(T("/")) &&
+	    string_view(tlsc.data(), tlsc.size()) == want);
+    } else {
+	check(plain.connect(http) && plain.get(T("/")) &&
+	    string_view(plain.data(), plain.size()) == want);
+    }
+}
+
 // Resolver names, IDN A-labels in Host and https URLs defaulting to TLS
 static int unit(HTTPTest &ht, Config &cfg) {
     const tstring hosts(T("httptest.hosts"));
@@ -469,6 +926,9 @@ static int unit(HTTPTest &ht, Config &cfg) {
 	return 1;
     }
     standalone(bound, sa);
+    urltest();
+    bigtest();
+    urlconnect(bound, false);
     res.init(ht, T("test"));
     res.refresh();
 
@@ -491,8 +951,8 @@ static int unit(HTTPTest &ht, Config &cfg) {
 	    if (!e) {
 		check(r.status() == 200 &&
 		    string_view(r.data(), r.size()) == host);
-		check(ranges::distance(r.responseviews()) > 0 &&
-		    ranges::all_of(r.responseviews(), [&](const auto &h) {
+		check(ranges::distance(r.responses()) > 0 &&
+		    ranges::all_of(r.responses(), [&](const auto &h) {
 			return r.response(h.first);
 		    }));
 	    }
@@ -507,14 +967,18 @@ static int unit(HTTPTest &ht, Config &cfg) {
 	longidn += "\xc3\xbc";
     fetch("http", longidn, "", EINVAL);
     pooltest<AsyncHTTPClient, HTTPClient>(ht, cfg, bound, 8);
+    retrytest(ht, cfg);
+    proxytest(ht, cfg, res, kept, bound, false);
     cfg.set(T("tls.enable"), true, HTTPServerSocket::section());
     cfg.set(T("tls.verify"), false, HTTPServerSocket::section());
     cfg.set(T("tls.sshkey"), false, HTTPServerSocket::section());
     if (TLSContext::client().init(cfg, HTTPServerSocket::section(), err) &&
 	HTTPTLSServer::tlsctx.init(cfg, HTTPServerSocket::section(), err)) {
 	fetch("https", "local.test", "local.test");
+	urlconnect(bound, true);
 	cfg.set(T("tls.enable"), true, T("pool"));
 	pooltest<AsyncHTTPTLSClient, HTTPTLSClient>(ht, cfg, bound, 4);
+	proxytest(ht, cfg, res, kept, bound, true);
     }
     kept.clear();
     ht.stop();

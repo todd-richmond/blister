@@ -21,6 +21,7 @@
 #include <time.h>
 #include "HTTPClient.h"
 #include "Log.h"
+#include "SMTPClient.h"
 
 static constexpr ulong MaxBody = 256UL * 1024 * 1024;
 static constexpr size_t MaxCopy = size_t{4} * 1024;	// request + small body
@@ -97,11 +98,13 @@ bool URL::set(const tchar *url) {
 	portnum = 80;
 	rpath = T("/");
 	rquery.erase();
+	userstr.erase();
+	passstr.erase();
 	return true;
     }
 
     tstring_view u(url), auth, rest;
-    tstring p(T("http")), h;
+    tstring p(T("http")), h, us, pw;
     size_t pos = u.find(T("://"));
     ushort pt;
 
@@ -116,6 +119,17 @@ bool URL::set(const tchar *url) {
     pos = u.find_first_of(T("/?#"));
     auth = u.substr(0, pos);
     rest = pos == tstring_view::npos ? tstring_view() : u.substr(pos);
+    if (pos = auth.rfind('@'); pos != tstring_view::npos) {
+	const tstring_view info = auth.substr(0, pos);
+	const size_t colon = info.find(':');
+
+	us.assign(info.substr(0, colon));
+	if (colon != tstring_view::npos)
+	    pw.assign(info.substr(colon + 1));
+	unescape(us, false);
+	unescape(pw, false);
+	auth.remove_prefix(pos + 1);
+    }
     if (p == T("http+unix") || p == T("https+unix")) {
 	h.assign(auth);
 	unescape(h, false);
@@ -161,12 +175,40 @@ bool URL::set(const tchar *url) {
     protstr = std::move(p);
     hoststr = std::move(h);
     portnum = pt;
+    userstr = std::move(us);
+    passstr = std::move(pw);
     rpath.assign(rest.substr(0, pos));
     if (rpath.empty())
 	rpath = T("/");
     rquery.assign(pos == tstring_view::npos ? tstring_view() :
 	rest.substr(pos + 1));
     return true;
+}
+
+tstring URL::escape(tstring_view str, tstring_view safe) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+#ifdef UNICODE
+    const string bytes = wchartoastring(str);
+#else
+    const string_view bytes = str;
+#endif
+    tstring s;
+
+    s.reserve(bytes.size());
+    for (const char c : bytes) {
+	const auto u = (uchar)c;
+
+	if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') ||
+	    (u >= '0' && u <= '9') || u == '-' || u == '.' || u == '_' ||
+	    u == '~' || (u < 0x80 && safe.contains((tchar)u))) {
+	    s += (tchar)u;
+	} else {
+	    s += '%';
+	    s += (tchar)hex[u >> 4];
+	    s += (tchar)hex[u & 15];
+	}
+    }
+    return s;
 }
 
 // skip to each escape with vectorized strcspn
@@ -228,7 +270,7 @@ bool HTTPResponse::parsenum(string_view s, ulong &n, bool hex) {
     const char *end = s.data() + s.size();
     auto [p, ec] = from_chars(s.data(), end, n, hex ? 16 : 10);
 
-    return ec == errc() && p == end && n <= MaxBody;
+    return ec == errc() && p == end;
 }
 
 bool HTTPResponse::parsestatus(string_view str, uint &code, bool &http11) {
@@ -258,6 +300,68 @@ bool HTTPResponse::hashost(tstring_view hdrs) {
 	    return false;
 	hdrs.remove_prefix(pos + 1);
     }
+}
+
+shared_ptr<const HTTPProxy> HTTPProxy::make(const URL &url, tstring_view user,
+    tstring_view pass) {
+    auto p = make_shared<HTTPProxy>();
+
+    if (user.empty()) {
+	user = url.user();
+	pass = url.pass();
+    }
+    if (url.prot() != T("http") || url.host().empty() ||
+	!p->addr.set(url.host().c_str(), url.port()))
+	return nullptr;
+    if (!user.empty()) {
+	const string cred = tstringtoastring(tstring(user) + T(":") +
+	    tstring(pass));
+	char *out;
+	size_t outsz;
+
+	base64encode(cred.data(), cred.size(), out, outsz);
+	unique_ptr<char[]> enc(out);
+
+	p->auth = "Basic ";
+	for (const char c : string_view(out, outsz)) {
+	    if (c != '\r' && c != '\n')		// wrapped every 60 characters
+		p->auth += c;
+	}
+    }
+    return p;
+}
+
+tstring HTTPResponse::absuri(string_view host, const tchar *path) {
+    tstring s;
+
+    if (path[0] == '*' && !path[1])
+	return path;
+    s = T("http://");
+    s += astringtotstring(host);
+    s += path;
+    return s;
+}
+
+string HTTPResponse::authority(const tstring &host, uint port) {
+    string h(tstringtoastring(host));
+
+    if (h.contains(':'))
+	h = format("[{}]", h);
+    return format("{}:{}", h, port);
+}
+
+string HTTPResponse::authority(const Sockaddr &sa) {
+    const tstring &req = sa.requestedhost();
+
+    return authority(req.empty() ? sa.ip() : req, sa.port());
+}
+
+string HTTPResponse::connectreq(string_view authority, const HTTPProxy &p) {
+    string s = format("CONNECT {0} HTTP/1.1\r\nHost: {0}\r\n", authority);
+
+    if (!p.auth.empty())
+	s += format("Proxy-Authorization: {}\r\n", p.auth);
+    return s += "\r\n";
 }
 
 string HTTPResponse::hosthdr(const Sockaddr &sa) {
@@ -485,6 +589,8 @@ HTTPResponse::Body HTTPResponse::framing(const HTTPHeaders &hdrs, uint sts,
 #endif
 		if (!parsenum(bytes, n, false) || (length && len != n))
 		    return Bad;
+		if (n > MaxBody)
+		    return Big;
 		len = n;
 		length = true;
 		if (comma == v.npos)
@@ -621,6 +727,8 @@ HTTPParser<S>::Step HTTPParser<S>::advance(HTTPResponse &r, bool head,
 		    reuse, remain)) {
 		case HTTPResponse::Body::Bad:
 		    return fail(EPROTO);
+		case HTTPResponse::Body::Big:
+		    return fail(EFBIG);
 		case HTTPResponse::Body::None:
 		    phase = Complete;
 		    break;
@@ -676,8 +784,10 @@ HTTPParser<S>::Step HTTPParser<S>::advance(HTTPResponse &r, bool head,
 	    if ((s = nextline(v)) != Step::Done)
 		return s;
 	    v = v.substr(0, v.find_first_of("; \t"));	// drop extensions
-	    if (!HTTPResponse::parsenum(v, len, true) || len > MaxBody - r.sz)
+	    if (!HTTPResponse::parsenum(v, len, true))
 		return fail(EPROTO);
+	    if (len > MaxBody - r.sz)
+		return fail(EFBIG);
 	    if (len) {
 		remain = len;
 		phase = ChunkData;
@@ -825,7 +935,28 @@ bool HTTPClient::connect(Socket &s, bool keepalive) {
     return true;
 }
 
-bool HTTPClient::connect(const Sockaddr &sa, bool keepalive, uint to) {
+bool HTTPClient::connect(const URL &url, bool keepalive, uint to) {
+    const tstring name(hostname(url));
+    const auto proto = url.port() ? Sockaddr::TCP : Sockaddr::UNIX;
+    Sockaddr sa(proto);
+
+    https = url.prot().starts_with(T("https"));
+    if (https && !wantstls()) {
+	sockerr = EPROTONOSUPPORT;
+	return false;
+    }
+    if (name.empty() || !sa.set(name.c_str(), url.port(), proto)) {
+	sockerr = EADDRNOTAVAIL;
+	return false;
+    }
+    if (!dial(sa, keepalive, to))
+	return false;
+    if (url.port())
+	hostval = hosthdr(name, url);
+    return true;
+}
+
+bool HTTPClient::dial(const Sockaddr &sa, bool keepalive, uint to) {
     const bool same = sa == addr && sa.requestedhost() == addr.requestedhost();
     timing_t begin;
     bool ok;
@@ -843,7 +974,7 @@ bool HTTPClient::connect(const Sockaddr &sa, bool keepalive, uint to) {
 	sock.close();
     }
     begin = Timing::now();
-    if ((ok = sock.connect(addr, to)) == true) {
+    if ((ok = sock.connect(proxied() ? prox->addr : addr, to)) == true) {
 	setup();
 	if (!(ok = onconnect()))
 	    sockerr = sock.err() ? sock.err() : EPROTO;
@@ -889,6 +1020,7 @@ bool HTTPClient::send(tstring_view op, const tchar *path, const void *data,
     const Method m = classify(op);
     const ulong bodysz = datasz;
     ullong sentbody = 0;
+    tstring abs;
     const timing_t issued = Timing::now();
     timing_t begin = 0;
     bool keep = false;
@@ -897,6 +1029,7 @@ bool HTTPClient::send(tstring_view op, const tchar *path, const void *data,
     if (streaming)
 	close();
     reset();
+    path = target(abs, path);
     if (!buildreq(req, op, path, hostval, ka, m.length, msgh ? nullptr :
 	data, datasz))
 	return false;
@@ -909,8 +1042,8 @@ bool HTTPClient::send(tstring_view op, const tchar *path, const void *data,
     const size_t headersz = req.size() -
 	(bodysz == Unknown ? 0 : bodysz - datasz);
 
-    for (bool first = true; sock.open() || (!msgh && connect(addr, ka,
-	cto)); first = false) {
+    for (bool first = true; sock.open() || (!msgh && dial(addr, ka, cto));
+	first = false) {
 	const bool retry = first && ka && !msgh;
 	const bool idem = retry && m.idem;
 	const bool timed = idem && rto > 200;
@@ -937,7 +1070,7 @@ bool HTTPClient::send(tstring_view op, const tchar *path, const void *data,
 #endif
 	}
 	if (sent)
-	    sent = transmit(data, datasz, off);
+	    sent = transmit(req, data, datasz, off);
 	sentbody += off - min(off, headersz);
 	if (sent) {
 	    const Step step = receive(head, keep);
@@ -977,15 +1110,17 @@ bool HTTPClient::send(tstring_view op, const tchar *path, const void *data,
 }
 
 bool HTTPClient::sendbegin(tstring_view op, const tchar *path) {
+    tstring abs;
     ulong len = Unknown;
 
     if (streaming)
 	close();
     reset();
+    path = target(abs, path);
     if (!buildreq(req, op, path, hostval, ka, classify(op).length, nullptr,
 	len))
 	return false;
-    if (!sock.open() && !connect(addr, ka, cto))
+    if (!sock.open() && !dial(addr, ka, cto))
 	return false;
     vsent = 0;
     vstart = Timing::now();
@@ -1093,8 +1228,37 @@ void HTTPClient::setup(void) {
     parser.reset();
 }
 
-bool HTTPClient::transmit(const void *data, ulong datasz, size_t &off) {
-    const size_t hsz = req.size();
+const tchar *HTTPClient::target(tstring &abs, const tchar *path) {
+    if (!absolute())
+	return path;
+    if (!prox->auth.empty())
+	header(T("Proxy-Authorization"), astringtotstring(prox->auth));
+    abs = absuri(hostval, path);
+    return abs.c_str();
+}
+
+// req may hold a request built before this connect
+bool HTTPClient::tunnel(void) {
+    const string cmd = connectreq(authority(addr), *prox);
+    size_t off = 0;
+    bool keep;
+
+    if (!transmit(cmd, nullptr, 0, off))
+	return false;
+    reset();
+    if (receive(true, keep) == Step::Done) {
+	if (sts / 100 == 2)
+	    return true;
+	sock.err(sts == 407 ? EACCES : ECONNREFUSED);	// status() has the reply
+    } else {
+	sock.err(sockerr);
+    }
+    return false;
+}
+
+bool HTTPClient::transmit(string_view hdr, const void *data, ulong datasz,
+    size_t &off) {
+    const size_t hsz = hdr.size();
     const size_t total = hsz + datasz;
 
     while (off < total) {
@@ -1104,13 +1268,13 @@ bool HTTPClient::transmit(const void *data, ulong datasz, size_t &off) {
 	if (h && datasz && h == hsz - off && h < (size_t)INT_MAX) {
 	    iovec iov[2];
 
-	    iov[0].iov_base = req.data() + off;
+	    iov[0].iov_base = (char *)hdr.data() + off;	// NOSONAR
 	    iov[0].iov_len = (iovlen_t)h;
 	    iov[1].iov_base = (char *)data;
 	    iov[1].iov_len = (iovlen_t)min((size_t)datasz, (size_t)INT_MAX - h);
 	    n = sock.writev(iov, 2);
 	} else if (h) {
-	    n = sock.write(req.data() + off, (uint)h);
+	    n = sock.write(hdr.data() + off, (uint)h);
 	} else {
 	    const size_t done = off - hsz;
 
@@ -1124,31 +1288,25 @@ bool HTTPClient::transmit(const void *data, ulong datasz, size_t &off) {
     return true;
 }
 
-void AsyncHTTPClient::Request::result_grow(DispatchCallback cb, char *, uint,
-    uint newsize) {
-    resize(newsize);
+void AsyncHTTPClient::Request::result_grow(DispatchCallback cb, ulong newcap) {
+    resize(newcap);
     cb();
 }
 
 void AsyncHTTPClient::Request::send(DispatchCallback cb, AsyncHTTPClient &c,
     tstring_view op, const tchar *path, const void *data, ulong len) {
-    if (!setup(cb, c, op, path, data, len))
+    if (!prepare(cb, c, op, path, data, len)) {
+	cb.ready();
 	return;
+    }
     c.acquire();
     c.submit(*this);
-}
-
-bool AsyncHTTPClient::Request::setup(DispatchCallback cb, AsyncHTTPClient &c,
-    tstring_view op, const tchar *path, const void *data, ulong len) {
-    if (prepare(cb, c, op, path, data, len))
-	return true;
-    cb.ready();
-    return false;
 }
 
 bool AsyncHTTPClient::Request::prepare(DispatchCallback cb, AsyncHTTPClient &c,
     tstring_view op, const tchar *path, const void *data, ulong len) {
     const Method m = classify(op);
+    tstring abs;
 
     bodysz = datasz = len;
     sentbody = 0;
@@ -1159,6 +1317,12 @@ bool AsyncHTTPClient::Request::prepare(DispatchCallback cb, AsyncHTTPClient &c,
     uncertain = false;
     written = 0;
     reset();
+    if (const auto p = c.absolute()) {
+	if (!p->auth.empty())
+	    header(T("Proxy-Authorization"), astringtotstring(p->auth));
+	abs = absuri(c.host, path);
+	path = abs.c_str();
+    }
     if (!buildreq(req, op, path, c.host, true, m.length, data, datasz)) {
 	caller = {};
 	return false;
@@ -1173,7 +1337,7 @@ AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, const Sockaddr &sa): addr(sa),
     parser(*s), sock(*s) {}
 
 AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url):
-    name(hostname(url)), host(HTTPResponse::hosthdr(name, url)),
+    name(HTTPResponse::hostname(url)), host(HTTPResponse::hosthdr(name, url)),
     intake(*new Intake(*s, *this)), parser(*s), port(url.port()), sock(*s) {
     dns = make_unique<Resolver::Addr>(intake, r);
 }
@@ -1217,9 +1381,12 @@ void AsyncHTTPClient::complete(Request &r, int err, timing_t now) {
 }
 
 void AsyncHTTPClient::connect(void) {
+    via = prox.load();
     state = Connecting;
     cstart = Timing::now();
-    if (dns)
+    if (via)
+	sock.connect(via->addr, cto);
+    else if (dns)
 	dns->lookup({ intake, Intake::resolved }, tstringtoastring(name), port);
     else
 	sock.connect(addr, cto);
@@ -1245,19 +1412,17 @@ void AsyncHTTPClient::connected(void) {
     }
     (void)sock.nodelay(true);
     (void)sock.setsockopt(SOL_SOCKET, SO_KEEPALIVE, true);
-    if (!onconnect(sock))
-	dialfail(T("connect"), EPROTO, sock.errstr());
-    else if (sock.layer())
-	shake();
+    if (via && wantstls())
+	tunnel();
     else
-	opened();
+	upgrade();
 }
 
 void AsyncHTTPClient::dialfail(const tchar *cmd, int e, const tstring &why) {
     cstart = dtiming.record(ckey, cstart);
     dlogi(Log::mod(T("http")), Log::cmd(cmd), Log::kv(T("addr"), addr.str()),
 	Log::error(why));
-    if (dns && ++dialed < dns->addresses().size()) {
+    if (!via && dns && ++dialed < dns->addresses().size()) {
 	sock.cancel();
 	(void)sock.close();
 	addr = dns->addresses()[dialed];
@@ -1268,7 +1433,7 @@ void AsyncHTTPClient::dialfail(const tchar *cmd, int e, const tstring &why) {
 }
 
 // RFC 5891: DNS, Host and SNI need the A-label form of an IDN
-tstring AsyncHTTPClient::hostname(const URL &url) {
+tstring HTTPResponse::hostname(const URL &url) {
     const tstring &h = url.host();
 
     if (ranges::none_of(h, [](tchar c) { return (tuchar)c >= 0x80; }))
@@ -1330,7 +1495,7 @@ void AsyncHTTPClient::down(int err, Down how) {
     sock.cancel();
     (void)sock.close();
     state = Closed;
-    growing = false;
+    growing = tunneling = false;
     parser.reset();
     for (size_t i = 0; i < all.size(); i++) {
 	Request *r = all[i];
@@ -1423,6 +1588,10 @@ void AsyncHTTPClient::io(bool event) {
     using enum Flow;
     Flow w;
 
+    if (tunneling) {
+	tunneled();
+	return;
+    }
     if (state != Open || growing)
 	return;
     if (event && sock.reason() == DispatchTimeout) {
@@ -1499,8 +1668,7 @@ AsyncHTTPClient::Step AsyncHTTPClient::reserve(Request &r, ulong newcap) {
 
     r.cap = newcap;
     growing = inreserve = true;
-    r.result_grow({ sock, IOSocket::ongrown }, r.result, (uint)r.sz,
-	(uint)newcap);
+    r.result_grow({ sock, IOSocket::ongrown }, newcap);
     inreserve = false;
     // cppcheck-suppress knownConditionTrueFalse
     if (growing)
@@ -1528,6 +1696,72 @@ void AsyncHTTPClient::submit(Request &r) {
     // an idle client writes on this thread, saving a worker handoff
     if (!head)
 	intake.call(Intake::drain);
+}
+
+void AsyncHTTPClient::tunnel(void) {
+    const string cmd = HTTPResponse::connectreq(name.empty() ?
+	HTTPResponse::authority(addr) : HTTPResponse::authority(name, port),
+	*via);
+    iovec iov;
+
+    iov.iov_base = (char *)cmd.data();		// NOSONAR
+    iov.iov_len = (iovlen_t)cmd.size();
+    if (sock.writev(&iov, 1) != (ssize_t)cmd.size()) {	// a new socket
+	dialfail(T("tunnel"), sock.err() ? sock.err() : EPROTO, sock.errstr());
+	return;
+    }
+    reply = make_unique<Reply>();
+    tunneling = true;
+    parser.reset();
+    sock.readable(IOSocket::onio, cto);
+}
+
+void AsyncHTTPClient::tunneled(void) {
+    int e;
+
+    if (sock.reason() == DispatchTimeout) {
+	e = ETIMEDOUT;
+    } else if (sock.error()) {
+	e = sock.err() ? sock.err() : ECONNRESET;
+    } else {
+	if (sock.reason() != DispatchNone)
+	    parser.wake();
+
+	const Step s = parser.advance(*reply, true, [this](ulong newcap) {
+	    return reply->grow(newcap) ? Step::Done : Step::Proto;
+	});
+
+	if (s == Step::Wait) {
+	    sock.readable(IOSocket::onio, cto);
+	    return;
+	}
+
+	const uint sts = reply->status();
+
+	reply = nullptr;
+	if (s == Step::Done) {
+	    tunneling = false;
+	    if (sts / 100 == 2) {
+		upgrade();
+		return;
+	    }
+	    e = sts == 407 ? EACCES : ECONNREFUSED;
+	} else {
+	    e = parser.err();
+	}
+    }
+    tunneling = false;
+    dialfail(T("tunnel"), e, e == ETIMEDOUT ? tstring(T("timeout")) :
+	tstring(tstrerror(e)));
+}
+
+void AsyncHTTPClient::upgrade(void) {
+    if (!onconnect(sock))
+	dialfail(T("connect"), EPROTO, sock.errstr());
+    else if (sock.layer())
+	shake();
+    else
+	opened();
 }
 
 // a request joins rq once partly sent so an early reply, as to a refused
