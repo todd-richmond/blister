@@ -102,19 +102,15 @@ public:
 		ok = false;
 	    }
 	}
-	cto = c.get(T("connecttimeout"), cto.load(), section);
-	ito = c.get(T("idletimeout"), ito.load(), section);
-	minconns = c.get(T("minconnections"), minconns.load(), section);
-	rto = c.get(T("iotimeout"), rto.load(), section);
+	cto = c.get(T("connecttimeout"), ConnectTimeout, section);
+	ito = c.get(T("idletimeout"), IdleTimeout, section);
+	minconns = c.get(T("minconnections"), MinConnections, section);
+	rto = c.get(T("iotimeout"), IOTimeout, section);
 	{
 	    FastSpinLocker lkr(lck);
 
 	    id = section ? section : T("");
 	    prefix = path;
-	    retrykey = id.empty() ? T("http::retry") : T("http::retry(") + id +
-		T(")");
-	    waitkey = id.empty() ? T("http::wait") : T("http::wait(") + id +
-		T(")");
 	    if (px || purl.empty())
 		proxy = std::move(px);
 	    tls.reset();
@@ -178,7 +174,8 @@ protected:
 	PrometheusHTTPStats stats;
     };
 
-    static constexpr uint MaxTries = 5;
+    static constexpr uint ConnectTimeout = 30 * 1000, IdleTimeout = 30 * 1000,
+	IOTimeout = 90 * 1000, MaxTries = 5, MinConnections = 16;
 
     static const Sockaddr &address(const shared_ptr<Server> &s) {
 	static const Sockaddr none;
@@ -253,20 +250,19 @@ protected:
 	    (*best)->cw -= total;
 	return best;
     }
-    // caller holds lck; copies only on a server change since contended
-    // refcounts dominate selection. old frees the prior one after lck
-    static void hold(shared_ptr<Server> &sel, const shared_ptr<Server> &s,
-	shared_ptr<Server> &old) {
-	if (sel != s) {
-	    old = s;
-	    sel.swap(old);
-	}
+    // client keys avoid lck
+    void retried(const auto &c) {
+	retries.fetch_add(1, memory_order_relaxed);
+	dtiming.add(c.rkey, 0);
     }
-    void retried(void) {
+    // any server not backing off
+    bool up(void) const {
+	const usec_t now = uticks();
 	FastSpinLocker lkr(lck);
 
-	retries.fetch_add(1, memory_order_relaxed);
-	dtiming.add(retrykey, 0);
+	return ranges::any_of(srvs, [now](const auto &s) {
+	    return s->down <= now;
+	});
     }
 
     virtual void connections(uint &nactive, uint &nidle) const = 0;
@@ -274,16 +270,19 @@ protected:
     virtual void refreshLimit(const Config &, const tchar *) {}
     // apply new timeouts to existing clients under lck
     virtual void retime(Server &s) { (void)s; }
+    static void waited(const HTTPClient &c, timing_t begin) {
+	dtiming.record(c.wkey, begin);
+    }
 
-    atomic<uint> cto = 30 * 1000, ito = 30 * 1000, minconns = 16, pending = 0;
+    atomic<uint> cto = ConnectTimeout, ito = IdleTimeout,
+	minconns = MinConnections, pending = 0;
     atomic<uint64_t> retries = 0;
-    atomic<uint> rto = 90 * 1000;
+    atomic<uint> rto = IOTimeout;
     tstring id, prefix;
     mutable SpinLock lck;
     shared_ptr<const HTTPProxy> proxy;
     optional<bool> tls;
     vector<shared_ptr<Server>> srvs;
-    tstring retrykey = T("http::retry"), waitkey = T("http::wait");
 
 private:
     static bool parse(vector<pair<Sockaddr, double>> &out, tstring_view item) {
@@ -410,19 +409,24 @@ public:
 	    pool.pending++;
 	    for (uint tries = 0; tries < MaxTries; ) {
 		const timing_t begin = Timing::now();
-		bool reused;
+		bool reused, waited;
 
 		if (exchange(again, true))
-		    pool.retried();
+		    pool.retried(*cl);
 		release();
-		if ((cl = pool.take(conn, pool.lease() ? begin : 0, target,
-		    exchange(path, nullptr))) == nullptr) {
+		waited = pool.lease();
+		if ((cl = pool.take(conn, target, exchange(path, nullptr))) ==
+		    nullptr) {
 		    pool.unlease();
 		    break;
 		}
+		if (waited)
+		    pool.waited(*cl, begin);
 		reused = cl->socket().open();
 		if (!reused && !cl->connect(conn->addr, true, pool.cto)) {
 		    pool.penalize(*conn);
+		    if (!pool.up())	// failed connects retry elsewhere
+			break;
 		    tries++;
 		    continue;
 		}
@@ -495,10 +499,9 @@ private:
 	busy++;
 	return true;
     }
-    // path, when set, is prefixed into target; begin is set when leasing
-    // could wait
-    unique_ptr<C> take(shared_ptr<Server> &sel, timing_t begin, tstring &target,
-	const tchar *path) {
+    // path, when set, is prefixed into target
+    unique_ptr<C> take(shared_ptr<Server> &sel, tstring &target, const tchar
+	*path) {
 	shared_ptr<Server> old;
 	decltype(Conn::idle) stale;		// closed after lck
 	FastSpinLocker lkr(lck);
@@ -506,13 +509,12 @@ private:
 	unique_ptr<C> c;
 	const shared_ptr<Server> *s;
 
-	if (begin)
-	    dtiming.record(waitkey, begin);
 	if (path)
 	    (target = prefix) += path;
 	if ((s = pick(avail)) == nullptr)
 	    return nullptr;
-	hold(sel, *s, old);
+	if (sel != *s)		// contended refcounts dominate selection
+	    old = exchange(sel, *s);	// freed after lck
 
 	auto &idle = static_cast<Conn &>(**s).idle;
 
@@ -554,7 +556,7 @@ private:
     }
     void refreshLimit(const Config &c, const tchar *section) override {
 	FastLocker lkr(clck);
-	const uint limit = c.get(T("maxconnections"), maxconns.load(), section);
+	const uint limit = c.get(T("maxconnections"), 0U, section);
 	const uint old = maxconns.exchange(limit);
 
 	if (old && (!limit || limit > old))
@@ -629,8 +631,7 @@ public:
 	    ntries++;
 	    ucaller = cb;
 	    penalize();
-	    pool.retried();
-	    start();
+	    start(nullptr, true);
 	    return true;
 	}
 	// data must remain valid until the callback is called
@@ -661,7 +662,7 @@ public:
 	    // Completion can destroy this request as soon as it is published.
 	    if (prepare(cb, *cl, method, target.c_str(), udata, udatasz)) {
 		if (retrying)
-		    pool.retried();
+		    pool.retried(*cl);
 		queue();
 	    } else {
 		cl->release();
@@ -674,9 +675,9 @@ public:
 	    if (conn && (sockerr || sts != 408))
 		pool.penalize(*conn);
 	}
-	void start(const tchar *path = nullptr) {
+	void start(const tchar *path, bool retrying = false) {
 	    pool.pending++;
-	    if (!dispatch(path)) {
+	    if (!dispatch(path, retrying)) {
 		const DispatchCallback cb = ucaller;
 
 		conn.reset();
@@ -698,8 +699,8 @@ public:
 	    }
 	    if (sockerr ? !fatal(sockerr) : retryable(sts)) {
 		penalize();
-		if (replayable() && ++ntries < MaxTries && dispatch(nullptr,
-		    true))
+		if (replayable() && ++ntries < MaxTries && (!dialfailed() ||
+		    pool.up()) && dispatch(nullptr, true))
 		    return true;
 	    } else if (!sockerr && sts < 500 && conn) {
 		pool.good(*conn);
@@ -766,7 +767,8 @@ private:
 	    clients.push_back(best);
 	}
 	best->acquire();
-	hold(sel, *s, old);
+	if (sel != *s)
+	    old = exchange(sel, *s);
 	return best;
     }
     Server *newserver(const Sockaddr &sa) const override {

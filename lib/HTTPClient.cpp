@@ -1314,7 +1314,7 @@ bool AsyncHTTPClient::Request::prepare(DispatchCallback cb, AsyncHTTPClient &c,
     client = &c;
     datap = data;
     attempts = 0;
-    uncertain = false;
+    dialfail = uncertain = false;
     written = 0;
     reset();
     if (const auto p = c.absolute()) {
@@ -1488,6 +1488,7 @@ void AsyncHTTPClient::shake(void) {
 
 void AsyncHTTPClient::down(int err, Down how) {
     deque<Request *> all(rq), dead;
+    const bool dialing = state == Connecting;
 
     all.insert(all.end(), wq.begin(), wq.end());
     rq.clear();
@@ -1518,8 +1519,10 @@ void AsyncHTTPClient::down(int err, Down how) {
     }
     if (!wq.empty())
 	connect();
-    for (Request *r : dead)
+    for (Request *r : dead) {
+	r->dialfail = dialing;
 	complete(*r, err);
+    }
 }
 
 void AsyncHTTPClient::drain(void) {

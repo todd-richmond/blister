@@ -355,12 +355,13 @@ public:
 	sock.rtimeout(rto = r);
 	sock.wtimeout(wto = w);
     }
-    // dtiming keys http::connect(id), http::retry(id) and http::<verb>(id);
-    // without "(id)" when unset
+    // dtiming keys http::connect(id), http::retry(id), http::wait(id) for
+    // pools and http::<verb>(id); without "(id)" when unset
     void timing(tstring_view id) {
 	tid = id;
 	timingkey(ckey, "connect", tid);
 	timingkey(rkey, "retry", tid);
+	timingkey(wkey, "wait", tid);
     }
     /*
      * chunked request body of unknown length: sendbegin(), sendchunk()s,
@@ -409,6 +410,8 @@ protected:
 private:
     using Step = HTTPParser<Socket>::Step;
 
+    friend class ClientPool;
+
     // connect() keeping https for reconnects
     bool dial(const Sockaddr &sa, bool keepalive, uint timeout);
     Step receive(bool head, bool &keep);
@@ -426,7 +429,7 @@ private:
     tstring rkey = T("http::retry");
     bool shared = false;
     PrometheusHTTPStats *sink = &own;
-    tstring tid, vkey;
+    tstring tid, vkey, wkey = T("http::wait");
     ulong vsent = 0;
     timing_t vstart = 0;
 };
@@ -485,6 +488,8 @@ public:
 
 	    return written - (ulong)min<size_t>(written, headersz);
 	}
+	// failed before connecting, so nothing was sent
+	bool dialfailed(void) const { return dialfail; }
 	bool prepare(DispatchCallback cb, AsyncHTTPClient &client,
 	    tstring_view op, const tchar *path, const void *data, ulong datasz);
 	void queue(void) { client->submit(*this); }
@@ -506,7 +511,7 @@ public:
 	AsyncHTTPClient *client = nullptr;
 	const void *datap = nullptr;
 	ulong datasz = 0;
-	bool headreq = false, idem = true;
+	bool dialfail = false, headreq = false, idem = true;
 	Request *qnext = nullptr;
 	timing_t queued = 0;
 	string req;
@@ -610,6 +615,8 @@ private:
     private:
 	AsyncHTTPClient &client;
     };
+
+    friend class ClientPool;
 
     AsyncHTTPClient(IOSocket *s, const Sockaddr &sa);
     AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url);
