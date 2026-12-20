@@ -1381,7 +1381,7 @@ void AsyncHTTPClient::complete(Request &r, int err, timing_t now) {
 }
 
 void AsyncHTTPClient::connect(void) {
-    via = prox.load();
+    via = proxyptr();
     state = Connecting;
     cstart = Timing::now();
     if (via)

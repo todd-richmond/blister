@@ -539,7 +539,11 @@ public:
     uint numPending(void) const { return pending - 1; }
     // for later connects; null dials the origin. Requests sent as the proxy
     // changes can fail and be retried
-    void proxy(shared_ptr<const HTTPProxy> p) { prox = std::move(p); }
+    void proxy(shared_ptr<const HTTPProxy> p) {
+	scoped_lock lk(pxlck);
+
+	prox = std::move(p);
+    }
     // record requests in s instead of this client's metrics(); not after the
     // first request
     void stats(PrometheusHTTPStats &s) { sink = &s; }
@@ -618,7 +622,12 @@ private:
 
     // the proxy if plain http is sent through it in absolute form
     shared_ptr<const HTTPProxy> absolute(void) const {
-	return wantstls() ? nullptr : prox.load();
+	return wantstls() ? nullptr : proxyptr();
+    }
+    shared_ptr<const HTTPProxy> proxyptr(void) const {
+	scoped_lock lk(pxlck);
+
+	return prox;
     }
     Flow bad(int err);
     Flow finish(Request &r);
@@ -655,12 +664,13 @@ private:
     atomic<Request *> inbox = nullptr;	// lock free LIFO, reversed by drain
     atomic<const DispatchObj *> incaller = nullptr;
     Intake &intake;
-    atomic<const Thread *> inthread = nullptr;	// self only within complete()
+    atomic<const Thread *> inthread = nullptr;
     PrometheusHTTPStats own;
     HTTPParser<IOSocket> parser;
     atomic<uint> pending = 1;
     ushort port = 0;
-    atomic<shared_ptr<const HTTPProxy>> prox;
+    shared_ptr<const HTTPProxy> prox;
+    mutable Lock pxlck;
     unique_ptr<Reply> reply;
     tstring rkey = T("http::retry");
     deque<Request *> rq;
