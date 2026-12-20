@@ -268,6 +268,16 @@ public:
 
 	(void)wake.connect(bound);
 	acceptor.join();
+	{
+	    const Locker lkr(mtx);
+
+	    for (Socket *s : open)		// idle keepalive reads
+#ifdef _WIN32
+		::shutdown(s->fd(), SD_BOTH);
+#else
+		::shutdown(s->fd(), SHUT_RDWR);
+#endif
+	}
 	for (auto &t : conns)
 	    t.join();
     }
@@ -351,7 +361,18 @@ private:
 		return;
 	    c.rtimeout(5000);
 	    conns.emplace_back([this, s = std::move(c)]() mutable {
+		{
+		    const Locker lkr(mtx);
+
+		    if (done)
+			return;
+		    open.push_back(&s);
+		}
 		serve(s);
+
+		const Locker lkr(mtx);
+
+		erase(open, &s);
 	    });
 	}
     }
@@ -412,6 +433,7 @@ private:
     vector<thread> conns;
     Socket lsock;
     Lock mtx;
+    vector<Socket *> open;		// served sockets, under mtx
     const Sockaddr origin;
     vector<string> seen;
 };
@@ -743,7 +765,7 @@ static void standalone(const Sockaddr &live, const Sockaddr &local) {
     (void)b.sendend();
 
     check(reserved.bind(local) && reserved.sockname(refused));
-    check(!a.connect(refused, true, 1000) && !a.post(T("/"), "body", 4));
+    check(!a.connect(refused, true, 100) && !a.post(T("/"), "body", 4));
     a.metrics(w);
     b.metrics(w);
 
