@@ -183,14 +183,22 @@ public:
 	    else
 		observe((double)val, true);
 	}
-	// observes elapsed seconds
-	void record(msec_t start) { add((double)(mticks() - start) / 1000); }
+	// adds seconds
+	template<class R, class P> void add(chrono::duration<R, P> d) {
+	    add(chrono::duration<double>(d).count());
+	}
+	void record(msec_t start) {
+	    add(chrono::milliseconds(mticks() - start));
+	}
 	// gauges and gauge histograms
 	void remove(arithmetic auto val) {
 	    if (type == PrometheusWriter::Gauge)
 		sum.fetch_sub((double)val, memory_order_relaxed);
 	    else
 		observe((double)val, false);
+	}
+	template<class R, class P> void remove(chrono::duration<R, P> d) {
+	    remove(chrono::duration<double>(d).count());
 	}
 	// gauges only
 	void set(arithmetic auto val) {
@@ -216,8 +224,9 @@ public:
     explicit PrometheusMetrics(PrometheusWriter::Type t, span<const double>
 	b = {}, string_view u = {}): defbounds(b), defunit(u), type(t) {}
 
-    void add(const PrometheusStr &name, arithmetic auto val, PrometheusLabels
-	labels = {}) {
+    // numbers or chrono durations, which add seconds
+    void add(const PrometheusStr &name, auto val, PrometheusLabels labels =
+	{}) {
 	series(name, labels).add(val);
     }
     // bounds only apply before the first update; empty unit keeps default
@@ -226,8 +235,8 @@ public:
 	labels = {}) {
 	series(name, labels).record(start);
     }
-    void remove(const PrometheusStr &name, arithmetic auto val,
-	PrometheusLabels labels = {}) {
+    void remove(const PrometheusStr &name, auto val, PrometheusLabels labels =
+	{}) {
 	series(name, labels).remove(val);
     }
     void report(PrometheusWriter &w) const;

@@ -948,6 +948,9 @@ static void promtest(void) {
     gdists.add("inflight", 0.5);
     gdists.add("inflight", 7);
     gdists.remove("inflight", 0.5);
+    gdists.add("queued", 500ms);		// binary exact so gsum is too
+    gdists.add("queued", chrono::seconds(3));
+    gdists.remove("queued", 500ms);
     sums.describe({"payload", "Payload \"size\"", "bytes"});
     sums.add("payload", 1000ULL);
     h.add(0.003);
@@ -968,7 +971,10 @@ static void promtest(void) {
 	s.contains("clash_total 1\n") && !s.contains("clash 2"));
     check(s.contains("inflight_seconds_bucket{le=\"10\"} 1\n") &&
 	s.contains("inflight_seconds_bucket{le=\"0.5\"} 0\n") &&
-	s.contains("inflight_seconds_gsum 7\n"));
+	s.contains("inflight_seconds_gsum 7\n") &&
+	s.contains("queued_seconds_bucket{le=\"0.5\"} 0\n") &&
+	s.contains("queued_seconds_bucket{le=\"5\"} 1\n") &&
+	s.contains("queued_seconds_gsum 3\n"));
     check(s.contains("# HELP payload_bytes Payload \\\"size\\\"\n") &&
 	s.contains("payload_bytes_count 1\n") &&
 	s.contains("payload_bytes_sum 1000\n"));
