@@ -1199,6 +1199,9 @@ inline time_t seconds(void) {
     return chrono::system_clock::to_time_t(chrono::system_clock::now());
 }
 
+template<typename T>
+concept arithmetic = is_arithmetic_v<T>;
+
 // string comparison functions using C library and string_view
 template<typename T>
 concept cstr_arg = is_pointer_v<decay_t<T>> &&

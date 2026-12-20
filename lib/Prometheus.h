@@ -18,6 +18,7 @@
 #ifndef Prometheus_h
 #define Prometheus_h
 
+#include <algorithm>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -114,9 +115,9 @@ public:
     void gauge(const PrometheusFamily &f, double val, PrometheusLabels labels =
 	{});
     void gaugehistogram(const PrometheusFamily &f, span<const double> bounds,
-	span<const ulong> counts, double sum, PrometheusLabels labels = {});
+	span<const uint64_t> counts, double sum, PrometheusLabels labels = {});
     void histogram(const PrometheusFamily &f, span<const double> bounds,
-	span<const ulong> counts, double sum, PrometheusLabels labels = {});
+	span<const uint64_t> counts, double sum, PrometheusLabels labels = {});
     void info(const PrometheusFamily &f, PrometheusLabels labels);
     // default labels from prometheus.labels and prometheus.label.<name>
     void labels(const Config &cfg);
@@ -132,7 +133,8 @@ public:
 private:
     Type cur = Counter;
     vector<string> families;
-    unordered_map<string, size_t, strhash, equal_to<>> familyindex;
+    unordered_map<string, pair<size_t, Type>, strhash, equal_to<>>
+	familyindex;
     string name;
     vector<string> names;
     bool quote = false, skip = false;
@@ -143,12 +145,11 @@ private:
     bool utf8;
     static string_view pfx;
 
-    template<class C> void buckets(Type type, span<const double> bounds,
-	span<const C> counts, double sum, PrometheusLabels labels);
+    void buckets(Type type, span<const double> bounds, span<const uint64_t>
+	counts, double sum, PrometheusLabels labels);
     static void escape(string &s, string_view val);
     void family(const PrometheusFamily &f, Type type);
     void labelname(string &str, string_view n) const;
-    // 6 decimals hide binary float noise
     static void number(string &s, double val);
     void putlabel(string &out, const PrometheusLabel &l);
     template<class V> void sample(string_view suffix, PrometheusLabels labels,
@@ -165,48 +166,82 @@ private:
  */
 class BLISTER PrometheusMetrics: nocopy {
 public:
-    // default histogram bounds
-    explicit PrometheusMetrics(PrometheusWriter::Type t, span<const double>
-	b = {}): defbounds(b), type(t) {}
+    // Prometheus default buckets
+    static constexpr double DurationBounds[] = {
+	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10
+    };
 
-    void add(const PrometheusStr &name, integral auto val, PrometheusLabels
+    // never freed, so a kept reference skips the per-update lookup
+    class BLISTER Series: nocopy {
+    public:
+	// counter increment, gauge delta or distribution observation
+	void add(arithmetic auto val) {
+	    if (type == PrometheusWriter::Counter)
+		count.fetch_add((uint64_t)val, memory_order_relaxed);
+	    else if (type == PrometheusWriter::Gauge)
+		sum.fetch_add((double)val, memory_order_relaxed);
+	    else
+		observe((double)val, true);
+	}
+	// observes elapsed seconds
+	void record(msec_t start) { add((double)(mticks() - start) / 1000); }
+	// gauges and gauge histograms
+	void remove(arithmetic auto val) {
+	    if (type == PrometheusWriter::Gauge)
+		sum.fetch_sub((double)val, memory_order_relaxed);
+	    else
+		observe((double)val, false);
+	}
+	// gauges only
+	void set(arithmetic auto val) {
+	    sum.store((double)val, memory_order_relaxed);
+	}
+
+    private:
+	span<const double> bounds;
+	unique_ptr<atomic<uint64_t>[]> buckets;
+	atomic<uint64_t> count = 0;
+	strhash_t hash = 0;
+	vector<PrometheusLabel> labels;
+	atomic<double> sum = 0;
+	string text;
+	PrometheusWriter::Type type = PrometheusWriter::Counter;
+
+	void observe(double val, bool add);
+
+	friend class PrometheusMetrics;
+    };
+
+    // default distribution bounds and unit
+    explicit PrometheusMetrics(PrometheusWriter::Type t, span<const double>
+	b = {}, string_view u = {}): defbounds(b), defunit(u), type(t) {}
+
+    void add(const PrometheusStr &name, arithmetic auto val, PrometheusLabels
 	labels = {}) {
-	update(name, (llong)val, labels, Add);
+	series(name, labels).add(val);
     }
-    // bounds only apply before the first update
+    // bounds only apply before the first update; empty unit keeps default
     void describe(const PrometheusFamily &f, span<const double> bounds = {});
     void record(const PrometheusStr &name, msec_t start, PrometheusLabels
 	labels = {}) {
-	update(name, (llong)(mticks() - start), labels, Add);
+	series(name, labels).record(start);
     }
-    // gauge histograms only
-    void remove(const PrometheusStr &name, integral auto val,
+    void remove(const PrometheusStr &name, arithmetic auto val,
 	PrometheusLabels labels = {}) {
-	update(name, (llong)val, labels, Remove);
+	series(name, labels).remove(val);
     }
     void report(PrometheusWriter &w) const;
-    // gauges only
-    void set(const PrometheusStr &name, integral auto val, PrometheusLabels
+    Series &series(const PrometheusStr &name, PrometheusLabels labels = {});
+    void set(const PrometheusStr &name, arithmetic auto val, PrometheusLabels
 	labels = {}) {
-	update(name, (llong)val, labels, Set);
+	series(name, labels).set(val);
     }
     // size="0-32Kb" style payload buckets
     static const PrometheusLabel &sizelabel(ullong size);
 
 private:
-    enum Op: uchar { Add, Remove, Set };
-
     static constexpr uint CACHESIZE = 256;
 
-    struct Family;
-    struct Series {
-	unique_ptr<atomic<uint64_t>[]> cnts;
-	const Family *fam = nullptr;
-	strhash_t hash = 0;
-	vector<PrometheusLabel> labels;
-	atomic<ullong> sum = 0;
-	string text;
-    };
     struct Family {
 	vector<double> bounds;
 	string help, name, unit;
@@ -216,16 +251,15 @@ private:
     // series are never freed so lookups skip the lock
     atomic<Series *> cache[CACHESIZE]{};
     span<const double> defbounds;
+    string_view defunit;
     unordered_map<strhash_t, Family> fams;
     mutable SpinRWLock lck;
     unordered_map<strhash_t, Series> smap;
     PrometheusWriter::Type type;
 
+    Series &create(const PrometheusStr &name, PrometheusLabels labels,
+	strhash_t hash);
     Family &family(const PrometheusStr &name);
-    Series *series(const PrometheusStr &name, PrometheusLabels labels, strhash_t
-	hash);
-    void update(const PrometheusStr &name, llong val, PrometheusLabels labels,
-	Op op);
 };
 
 /*
@@ -253,19 +287,15 @@ public:
 	entries);
 
 private:
-    // Prometheus default buckets
-    static constexpr double DurationBounds[] = {
-	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10
-    };
-
     atomic<uint64_t> codes[5]{};
     atomic<usec_t> duration = 0;
-    atomic<uint64_t> durations[std::size(DurationBounds) + 1]{};
+    atomic<uint64_t> durations[std::size(PrometheusMetrics::DurationBounds) +
+	1]{};
     atomic<uint64_t> errors = 0;
     atomic<ullong> reqbytes = 0, resbytes = 0;
 };
 
-// histograms default to Prometheus buckets in milliseconds
+// distributions default to seconds and DurationBounds
 extern BLISTER PrometheusMetrics &cntrstats, &gaugestats, &gdstats, &sumstats,
    &tdstats;
 

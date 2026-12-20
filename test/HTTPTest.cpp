@@ -930,6 +930,59 @@ static void urlconnect(const Sockaddr &live, bool secure) {
     }
 }
 
+// registries, handles, double gauges, seconds defaults and type clashes
+static void promtest(void) {
+    static constexpr PrometheusLabel path[] = {{"path", "/a"}};
+    PrometheusMetrics cntrs(PrometheusWriter::Counter);
+    PrometheusMetrics gauges(PrometheusWriter::Gauge);
+    PrometheusMetrics gdists(PrometheusWriter::GaugeHistogram,
+	PrometheusMetrics::DurationBounds, "seconds");
+    PrometheusMetrics sums(PrometheusWriter::Summary, {}, "seconds");
+    PrometheusMetrics::Series &h = tdstats.series("httptest_duration", path);
+    PrometheusWriter w(nullptr);
+
+    cntrs.add("hits", 3);
+    cntrs.series("hits").add(2U);
+    gauges.set("temp", 21.5);
+    gauges.add("temp", 0.25);
+    gdists.add("inflight", 0.5);
+    gdists.add("inflight", 7);
+    gdists.remove("inflight", 0.5);
+    sums.describe({"payload", "Payload \"size\"", "bytes"});
+    sums.add("payload", 1000ULL);
+    h.add(0.003);
+    h.add(0.2);
+    h.record(mticks() - 1500);
+    w.counter({"clash"}, 1);
+    w.gauge({"clash"}, 2.0);
+    cntrs.report(w);
+    gauges.report(w);
+    gdists.report(w);
+    sums.report(w);
+    tdstats.report(w);
+
+    const string &s = w.finish();
+
+    check(&h == &tdstats.series("httptest_duration", path));
+    check(s.contains("hits_total 5\n") && s.contains("temp 21.75\n") &&
+	s.contains("clash_total 1\n") && !s.contains("clash 2"));
+    check(s.contains("inflight_seconds_bucket{le=\"10\"} 1\n") &&
+	s.contains("inflight_seconds_bucket{le=\"0.5\"} 0\n") &&
+	s.contains("inflight_seconds_gsum 7\n"));
+    check(s.contains("# HELP payload_bytes Payload \\\"size\\\"\n") &&
+	s.contains("payload_bytes_count 1\n") &&
+	s.contains("payload_bytes_sum 1000\n"));
+    check(s.contains("# UNIT httptest_duration_seconds seconds\n") &&
+	s.contains("httptest_duration_seconds_bucket{path=\"/a\",le=\"0.005\"} "
+	"1\n") && s.contains("httptest_duration_seconds_bucket{path=\"/a\","
+	"le=\"0.25\"} 2\n") && s.contains("httptest_duration_seconds_bucket{"
+	"path=\"/a\",le=\"2.5\"} 3\n") &&
+	s.contains("httptest_duration_seconds_count{path=\"/a\"} 3\n"));
+    check(PrometheusMetrics::sizelabel(0).value == "0" &&
+	PrometheusMetrics::sizelabel(32ULL << 10).value == "0-32Kb" &&
+	PrometheusMetrics::sizelabel((32ULL << 10) + 1).value == "32Kb-128Kb");
+}
+
 // Resolver names, IDN A-labels in Host and https URLs defaulting to TLS
 static int unit(HTTPTest &ht, Config &cfg) {
     const tstring hosts(T("httptest.hosts"));
@@ -949,6 +1002,7 @@ static int unit(HTTPTest &ht, Config &cfg) {
     }
     standalone(bound, sa);
     urltest();
+    promtest();
     bigtest();
     urlconnect(bound, false);
     res.init(ht, T("test"));

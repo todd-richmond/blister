@@ -44,7 +44,8 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
   - `metrics()` writes `http_server_accepted_connections_total`, `http_server_open_connections`, and the `http_server_*` request families.
   - Scrapes support `timing=N`, `name[]=`, and `prometheus.label.*`.
 - [Prometheus.h](Prometheus.h)
-  - `PrometheusWriter` formats `/metrics`; `PrometheusMetrics` tracks series; `PrometheusFamily`, `PrometheusStr`, `PrometheusLabel`, and `PrometheusLabels` describe them.
+  - `PrometheusWriter` formats `/metrics` and drops a family reused with another type; `PrometheusMetrics` tracks series, and `series()` returns a permanent handle; `PrometheusFamily`, `PrometheusStr`, `PrometheusLabel`, and `PrometheusLabels` describe them.
+  - Registries `cntrstats`, `gaugestats` (double values), `gdstats`, `sumstats`, and `tdstats`; distributions default to unit `seconds` and `DurationBounds`, and `record(start)` observes elapsed seconds.
   - `PrometheusHTTPStats` counts requests by status class, a duration histogram, and body bytes for servers and clients.
 - [MPHTTPServer.h](MPHTTPServer.h)
   - `MPHTTPDaemon` supervises workers; `MPHTTPDispatcher` dispatches; `MPHTTPSocket` handles requests; `MPHTTPListenSocket` accepts; `SimpleMPHTTPListenSocket` constructs handlers.

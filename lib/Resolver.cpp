@@ -549,7 +549,7 @@ public:
     struct ServerStats {
 	bool active;
 	double avgtime;			// seconds
-	array<ulong, RTT_BUCKETS> durations;
+	array<uint64_t, RTT_BUCKETS> durations;
 	usec_t dursum;
 	uint errors, hits, queries;
 	array<uint, 16> rcodes;
@@ -590,7 +590,7 @@ private:
 	const Sockaddr addr;
 	Mux &mux;
 	usec_t avgtime = 0, dursum = 0;
-	array<ulong, RTT_BUCKETS> durations{};
+	array<uint64_t, RTT_BUCKETS> durations{};
 	int errcount = 0, lasterr = 0;
 	array<uint, 16> rcodes{};
 	usec_t errtime = 0;
