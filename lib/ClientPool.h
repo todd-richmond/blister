@@ -652,7 +652,7 @@ public:
     private:
 	// path, when set, rebuilds target
 	bool dispatch(const tchar *path, bool retrying = false) {
-	    C *cl = pool.select(conn, target, path);
+	    C *cl = pool.select(conn, index, target, path);
 	    const DispatchCallback cb = ucaller;
 
 	    if (!cl)
@@ -711,6 +711,7 @@ public:
 
 	shared_ptr<Server> conn;
 	tstring hdrs, method, target;
+	size_t index = 0;
 	bool invalidhdrs = false;
 	uint ntries = 0;
 	AsyncHTTPClientPool &pool;
@@ -738,7 +739,8 @@ private:
     }
     // least busy client of the next server, reserved so selects balance
     // and a refresh cannot delete it
-    C *select(shared_ptr<Server> &sel, tstring &target, const tchar *path) {
+    C *select(shared_ptr<Server> &sel, size_t &index, tstring &target,
+	const tchar *path) {
 	shared_ptr<Server> old;
 	FastSpinLocker lkr(lck);
 	uint avail, least = UINT_MAX;
@@ -752,9 +754,16 @@ private:
 
 	auto &clients = static_cast<Conn &>(**s).clients;
 
-	for (C *c : clients) {
-	    if (const uint n = c->numPending(); n < least) {
-		best = c;
+	// Clients only append while sel owns the server. Retries scan afresh.
+	if (path && sel == *s && !clients[index]->numPending()) {
+	    best = clients[index];
+	    best->acquire();
+	    return best;
+	}
+	for (size_t i = 0; i < clients.size(); i++) {
+	    if (const uint n = clients[i]->numPending(); n < least) {
+		index = i;
+		best = clients[i];
 		if (!(least = n))
 		    break;
 	    }
@@ -764,6 +773,7 @@ private:
 	    best = new C(dsp, (*s)->addr);
 	    configure(*best, **s);
 	    best->timeout(cto, rto);
+	    index = clients.size();
 	    clients.push_back(best);
 	}
 	best->acquire();

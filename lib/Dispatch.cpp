@@ -187,7 +187,9 @@ bool Dispatcher::exec() {
 		obj->flags = (flags & ~DSP_Ready) | DSP_Active;
 		olock.unlock();
 		if (counted) {
-		    scanning.fetch_sub(1, memory_order_seq_cst);
+		    if (scanning.fetch_sub(1, memory_order_seq_cst) == 1 &&
+			!rlist.empty())
+			wake(1);
 		    counted = false;
 		}
 		cb(obj);
@@ -1646,7 +1648,8 @@ void Dispatcher::wake(uint cnt, bool force) {
     while (cnt && rsz > s) {
 	uint n = (min)({cnt, maxwake, (uint)(rsz - s)});
 	// a few more awake workers than CPUs cover I/O without olock thrashing
-	static const uint cap = Processor::count() * 3 / 2;
+	static const uint cpus = Processor::count();
+	const uint cap = cpus * 3 / 2;
 	const uint w = (uint)workers.load(memory_order_relaxed);
 	const uint parked = sema4.waiting();
 	const uint awake = w > parked ? w - parked : 0;
@@ -1659,8 +1662,12 @@ void Dispatcher::wake(uint cnt, bool force) {
 		wakeup(0);
 	    return;
 	}
-	if (!force)
-	    n = (min)(n, cap - awake);
+	if (!force) {
+	    // The last scanner passes the wake on before entering a callback.
+	    if (awake >= cpus && s)
+		return;
+	    n = (min)(n, awake < cpus ? cpus - awake : 1U);
+	}
 
 	if (scanning.compare_exchange_weak(s, s + n, memory_order_acquire,
 	    memory_order_relaxed)) {
