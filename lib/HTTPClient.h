@@ -84,7 +84,8 @@ private:
  * sent in absolute form and TLS ones through a CONNECT tunnel. For TCP origins
  * only
  */
-struct BLISTER HTTPProxy {
+class BLISTER HTTPProxy {
+public:
     // null unless url is http with a resolvable host; Basic user:pass
     // credentials, from url when user is empty, unless that is empty too
     static shared_ptr<const HTTPProxy> make(const URL &url, tstring_view user =

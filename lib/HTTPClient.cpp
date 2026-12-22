@@ -119,7 +119,8 @@ bool URL::set(const tchar *url) {
     pos = u.find_first_of(T("/?#"));
     auth = u.substr(0, pos);
     rest = pos == tstring_view::npos ? tstring_view() : u.substr(pos);
-    if (pos = auth.rfind('@'); pos != tstring_view::npos) {
+    pos = auth.rfind('@');
+    if (pos != tstring_view::npos) {
 	const tstring_view info = auth.substr(0, pos);
 	const size_t colon = info.find(':');
 

@@ -256,7 +256,7 @@ public:
 
 	if (!lsock.listen(sa) || !lsock.sockname(bound))
 	    return false;
-	acceptor = thread([this] { run(); });
+	acceptor = jthread([this] { run(); });
 	return true;
     }
     void stop(void) {
@@ -296,7 +296,7 @@ private:
 
 	return pos == low.npos ? 0 : (size_t)atoll(low.c_str() + pos + 17);
     }
-    static void pump(const Socket &from, Socket &to) {
+    static void pump(const Socket &from, const Socket &to) {
 	char buf[4096];
 	int n;
 
@@ -325,7 +325,7 @@ private:
 	buf.erase(0, head.size());
 	return true;
     }
-    static bool relaybody(const Socket &from, Socket &to, string &buf,
+    static bool relaybody(const Socket &from, const Socket &to, string &buf,
 	size_t len) {
 	const size_t have = min(len, buf.size());
 
@@ -405,7 +405,7 @@ private:
 		if (!sendall(c, ok.data(), ok.size()))
 		    return;
 
-		thread t([&] { pump(o, c); });
+		jthread t([&o, &c] { pump(o, c); });
 
 		pump(c, o);
 		t.join();
@@ -429,9 +429,9 @@ private:
     }
 
     atomic_bool done = false;
-    thread acceptor;
+    jthread acceptor;
     Sockaddr bound;
-    vector<thread> conns;
+    vector<jthread> conns;
     Socket lsock;
     Lock mtx;
     vector<Socket *> open;		// served sockets, under mtx
@@ -815,7 +815,7 @@ static void bigtest(void) {
     check(ls.listen(sa) && ls.sockname(bound));
     for (const auto reply : replies) {
 	HTTPClient hc;
-	thread peer([&ls, reply] {
+	jthread peer([&ls, reply] {
 	    char buf[1024];
 	    Socket s;
 
@@ -862,7 +862,7 @@ static void retrytest(HTTPTest &ht, Config &cfg) {
     cfg.set(T("servers"), bound.ipstr().c_str(), T("retry"));
     cfg.set(T("maxconnections"), 1U, T("retry"));
 
-    thread peer([&ls, &accepts] {
+    jthread peer([&ls, &accepts] {
 	char buf[4096];
 	size_t next = 0;
 
@@ -918,7 +918,7 @@ static void urlconnect(const Sockaddr &live, bool secure) {
     const tstring port(astringtotstring(to_string((uint)live.port())));
     const URL http((T("http://127.0.0.1:") + port + T("/")).c_str());
     const URL https((T("https://127.0.0.1:") + port + T("/")).c_str());
-    const string want("127.0.0.1:" + to_string((uint)live.port()));
+    const string want = format("127.0.0.1:{}", live.port());
     HTTPClient plain;
     HTTPTLSClient tlsc;
 

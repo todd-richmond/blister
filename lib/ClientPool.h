@@ -337,8 +337,8 @@ private:
 	pos = out.size();
 	for (const auto &sa : sl)
 	    out.emplace_back(sa.val, weight);
-	for (auto &e : out | views::drop(pos))
-	    e.second /= (double)(out.size() - pos);
+	for (auto &[addr, w] : out | views::drop(pos))
+	    w /= (double)(out.size() - pos);
 	return true;
     }
 };
