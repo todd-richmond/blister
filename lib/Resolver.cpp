@@ -423,7 +423,7 @@ Resolver::SysConfig Resolver::SysConfig::load(const tstring &path) {
 	adapters(all);
 #endif
     // a local caching nameserver is used only when it is the sole server
-    copy_if(all.begin(), all.end(), back_inserter(sys.servers),
+    ranges::copy_if(all, back_inserter(sys.servers),
 	[](const Sockaddr &sa) { return !sa.localhost(); });
     if (sys.servers.empty())
 	sys.servers = std::move(all);
@@ -603,12 +603,14 @@ private:
 	MuxReq(const Query &query, ushort id): q(query) { q.id(id); }
 
 	int slot(const Conn *c) const {
+	    // NOLINTNEXTLINE(llvm-qualified-auto,readability-qualified-auto)
 	    const auto it = ranges::find(tried, c);
 
 	    return it == tried.end() ? -1 : (int)(it - tried.begin());
 	}
 	// most recently used first; a new server replaces the oldest
 	void use(Conn *c) {
+	    // NOLINTNEXTLINE(llvm-qualified-auto,readability-qualified-auto)
 	    auto it = ranges::find(tried, c);
 
 	    if (it == tried.end())
@@ -658,7 +660,7 @@ private:
 	// a callback in flight at close() may still report a failure
 	void reset(uint part) override {
 	    if (part < socks.size())
-		socks[part]->reset();
+		(*socks[part]).reset();
 	}
 
     private:

@@ -271,7 +271,7 @@ public:
 	{
 	    const Locker lkr(mtx);
 
-	    for (Socket *s : open)		// idle keepalive reads
+	    for (const Socket *s : open)	// idle keepalive reads
 #ifdef _WIN32
 		::shutdown(s->fd(), SD_BOTH);
 #else
@@ -296,7 +296,7 @@ private:
 
 	return pos == low.npos ? 0 : (size_t)atoll(low.c_str() + pos + 17);
     }
-    static void pump(Socket &from, Socket &to) {
+    static void pump(const Socket &from, Socket &to) {
 	char buf[4096];
 	int n;
 
@@ -310,7 +310,7 @@ private:
 	::shutdown(to.fd(), SHUT_WR);
 #endif
     }
-    static bool readhead(Socket &s, string &buf, string &head) {
+    static bool readhead(const Socket &s, string &buf, string &head) {
 	size_t pos;
 
 	while ((pos = buf.find(crlf2)) == buf.npos) {
@@ -325,7 +325,8 @@ private:
 	buf.erase(0, head.size());
 	return true;
     }
-    static bool relaybody(Socket &from, Socket &to, string &buf, size_t len) {
+    static bool relaybody(const Socket &from, Socket &to, string &buf,
+	size_t len) {
 	const size_t have = min(len, buf.size());
 
 	if (!sendall(to, buf.data(), have))
@@ -341,7 +342,7 @@ private:
 	}
 	return true;
     }
-    static bool sendall(Socket &s, const char *p, size_t n) {
+    static bool sendall(const Socket &s, const char *p, size_t n) {
 	while (n) {
 	    const int w = s.write(p, (uint)n);
 
@@ -360,7 +361,7 @@ private:
 	    if (!lsock.accept(c) || done)
 		return;
 	    c.rtimeout(5000);
-	    conns.emplace_back([this, s = std::move(c)]() mutable {
+	    conns.emplace_back([this, s = std::move(c)] mutable {
 		{
 		    const Locker lkr(mtx);
 
@@ -752,6 +753,7 @@ static void standalone(const Sockaddr &live, const Sockaddr &local) {
 
     check(a.connect(live, true) && a.get(T("/")));
     const tchar *ctype = a.response(T("Content-Type"));
+    // cppcheck-suppress nullPointerRedundantCheck
     const tstring saved(ctype ? ctype : T(""));
 
     check(a.post(T("/"), "body", 4) && saved == T("text/plain") &&
