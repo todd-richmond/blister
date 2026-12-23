@@ -652,9 +652,9 @@ private:
     Flow readall(void);
     Flow writeall(void);
     Step reserve(Request &r, ulong newcap);
-    // final skips the request's resend()
+    // noresend skips the request's resend()
     void complete(Request &r, int err, timing_t now = Timing::now(), bool
-	final = false);
+	noresend = false);
     void connect(void);
     void connected(void);
     void dialfail(const tchar *cmd, int e, const tstring &why);

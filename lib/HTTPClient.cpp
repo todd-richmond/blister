@@ -1396,12 +1396,13 @@ AsyncHTTPClient::Flow AsyncHTTPClient::bad(int err) {
 }
 
 // the Request can be reused or destroyed as soon as it has been completed
-void AsyncHTTPClient::complete(Request &r, int err, timing_t now, bool final) {
+void AsyncHTTPClient::complete(Request &r, int err, timing_t now, bool
+    noresend) {
     sink->record(err ? 0 : r.sts, now - r.queued,
 	r.sentbody + r.bodyprogress(), err ? 0 : r.sz);
     release();
     r.sockerr = err;
-    if (!final && r.resend())
+    if (!noresend && r.resend())
 	return;
 
     const DispatchCallback co = exchange(r.caller, {});
