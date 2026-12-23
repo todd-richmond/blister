@@ -377,7 +377,7 @@ private:
 	    });
 	}
     }
-    void serve(Socket &c) {
+    void serve(const Socket &c) {
 	static constexpr string_view deny = "HTTP/1.1 407 Proxy Authentication "
 	    "Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 	static constexpr string_view ok =
@@ -475,6 +475,72 @@ private:
     Condvar cv;
     AsyncHTTPClient::Request req;
 };
+
+// one plain client; send() then wait() blocks the caller
+class AbortProbe: public DispatchObj {
+public:
+    AbortProbe(HTTPTest &ht, const Sockaddr &sa): DispatchObj(ht),
+	client(*this, sa), cv(mtx), req(*this) {
+	client.timeout(5000, 5000);
+    }
+
+    void abort(void) { client.abort(req); }
+    const AsyncHTTPClient::Request &result(void) const { return req; }
+    void send(void) { req.send({ *this, done }, client, T("GET"), T("/")); }
+    bool wait(void) {
+	const Locker lkr(mtx);
+
+	while (!finished)
+	    if (!cv.wait(5000))
+		return false;
+	finished = false;
+	return true;
+    }
+
+private:
+    DSP_DECLARE(AbortProbe, done) {
+	const Locker lkr(mtx);
+
+	finished = true;
+	cv.broadcast();
+    }
+
+    AsyncHTTPClient client;
+    bool finished = false;
+    Lock mtx;
+    Condvar cv;
+    AsyncHTTPClient::Request req;
+};
+
+// abort fails a queued or written request at once and ignores a request
+// that has since been sent again
+static void aborttest(HTTPTest &ht, const Sockaddr &live) {
+    Socket stall;			// never accepts: requests get no reply
+    Sockaddr sa(T("127.0.0.1"), (ushort)0, Sockaddr::TCP), stalled;
+
+    check(stall.listen(sa) && stall.sockname(stalled));
+    {
+	AbortProbe p(ht, stalled);
+	const usec_t begin = uticks();
+
+	p.send();
+	p.abort();
+	check(p.wait() && p.result().err() == ETIMEDOUT);
+	p.send();
+	this_thread::sleep_for(chrono::milliseconds(100));	// written
+	p.abort();
+	check(p.wait() && p.result().err() == ETIMEDOUT);
+	check(uticks() - begin < 4000000UL);
+    }
+
+    AbortProbe p(ht, live);
+
+    p.send();
+    check(p.wait() && !p.result().err() && p.result().status() == 200);
+    p.abort();
+    p.send();
+    check(p.wait() && !p.result().err() && p.result().status() == 200);
+}
 
 // requests through an AsyncHTTPClientPool; get() blocks the caller
 template<class C>
@@ -1050,6 +1116,7 @@ static int unit(HTTPTest &ht, Config &cfg) {
     for (uint u = 0; u < 64; ++u)		// A-label over 63 octets
 	longidn += "\xc3\xbc";
     fetch("http", longidn, "", EINVAL);
+    aborttest(ht, bound);
     pooltest<AsyncHTTPClient, HTTPClient>(ht, cfg, bound, 8);
     retrytest(ht, cfg);
     proxytest(ht, cfg, res, kept, bound, false);

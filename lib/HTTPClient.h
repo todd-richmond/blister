@@ -513,6 +513,7 @@ public:
 	const void *datap = nullptr;
 	ulong datasz = 0;
 	bool dialfail = false, headreq = false, idem = true;
+	uint gen = 0;			// per prepare(), for abort()
 	Request *qnext = nullptr;
 	timing_t queued = 0;
 	string req;
@@ -535,10 +536,13 @@ public:
 	AsyncHTTPClient(new IOSocket(parent, *this), r, url) {}
     virtual ~AsyncHTTPClient() {
 	dns.reset();
-	intake.erase();
+	intake.DispatchObj::erase();
 	sock.erase();
     }
 
+    // fail r with ETIMEDOUT if still queued or in flight, dropping its
+    // connection once written; a no-op once r has completed
+    void abort(Request &r);
     const Sockaddr &address(void) const { return addr; }
     // http_client_* series labeled server_address and server_port
     void metrics(PrometheusWriter &w) const;
@@ -567,8 +571,10 @@ public:
     // pending counts requests + owner; self deletes once idle after release()
     void acquire(void) { pending++; }
     void release(void) {
-	if (!--pending)
+	if (!--pending) {
+	    intake.detach();	// a stopping dispatcher erase()s it instead
 	    intake.ready(Intake::drain);
+	}
     }
 
 protected:
@@ -610,8 +616,11 @@ private:
 	Intake(DispatchObj &parent, AsyncHTTPClient &c):
 	    DispatchObj(child, parent), client(c) {}
 
+	DSP_DECLARE(Intake, aborted) { client.aborted(); }
 	DSP_DECLARE(Intake, drain) { client.drain(); }
 	DSP_DECLARE(Intake, resolved) { client.resolved(); }
+
+	void erase(void) override { delete &client; }
 
     private:
 	AsyncHTTPClient &client;
@@ -637,12 +646,15 @@ private:
 
 	return prox;
     }
+    void aborted(void);
     Flow bad(int err);
     Flow finish(Request &r);
     Flow readall(void);
     Flow writeall(void);
     Step reserve(Request &r, ulong newcap);
-    void complete(Request &r, int err, timing_t now = Timing::now());
+    // final skips the request's resend()
+    void complete(Request &r, int err, timing_t now = Timing::now(), bool
+	final = false);
     void connect(void);
     void connected(void);
     void dialfail(const tchar *cmd, int e, const tstring &why);
@@ -650,6 +662,8 @@ private:
     void drain(void);
     void enqueue(Request &r);
     void grown(void);
+    // moves submitted requests to wq; true if any
+    bool intake_all(void);
     void io(bool event = true);
     void opened(void);
     void resolved(void);
@@ -661,6 +675,8 @@ private:
     // TLS if wanted, then requests
     void upgrade(void);
 
+    vector<pair<Request *, uint>> aborts;	// request, gen; under ablck
+    SpinLock ablck;
     const tstring name;
     const string host;
     tstring ckey = T("http::connect");

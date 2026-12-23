@@ -1315,6 +1315,7 @@ bool AsyncHTTPClient::Request::prepare(DispatchCallback cb, AsyncHTTPClient &c,
     client = &c;
     datap = data;
     attempts = 0;
+    ++gen;
     dialfail = uncertain = false;
     written = 0;
     reset();
@@ -1343,6 +1344,45 @@ AsyncHTTPClient::AsyncHTTPClient(IOSocket *s, Resolver &r, const URL &url):
     dns = make_unique<Resolver::Addr>(intake, r);
 }
 
+void AsyncHTTPClient::abort(Request &r) {
+    {
+	FastSpinLocker lkr(ablck);
+
+	aborts.emplace_back(&r, r.gen);
+    }
+    intake.ready(Intake::aborted);
+}
+
+// pointers are compared before use: a completed request may be gone
+void AsyncHTTPClient::aborted(void) {
+    vector<pair<Request *, uint>> list;
+    const bool added = intake_all();
+
+    {
+	FastSpinLocker lkr(ablck);
+
+	list.swap(aborts);
+    }
+    for (const auto &[r, g] : list) {
+	if (const auto it = ranges::find(wq, r); it != wq.end()) {
+	    if (r->gen == g) {
+		wq.erase(it);
+		complete(*r, ETIMEDOUT, Timing::now(), true);
+	    }
+	} else if (const auto rit = ranges::find(rq, r); rit != rq.end() &&
+	    r->gen == g) {
+	    dlogi(Log::mod(T("http")), Log::cmd(T("abort")), Log::kv(T("addr"),
+		addr.ipstr()));
+	    rq.erase(rit);
+	    complete(*r, ETIMEDOUT, Timing::now(), true);
+	    // its response may still arrive: pipelined requests replay
+	    down(ECONNABORTED, Down::Resend);
+	}
+    }
+    if (added && state == Open && !growing)
+	io(false);
+}
+
 AsyncHTTPClient::Flow AsyncHTTPClient::bad(int err) {
     Request &r = *rq.front();
 
@@ -1356,12 +1396,12 @@ AsyncHTTPClient::Flow AsyncHTTPClient::bad(int err) {
 }
 
 // the Request can be reused or destroyed as soon as it has been completed
-void AsyncHTTPClient::complete(Request &r, int err, timing_t now) {
+void AsyncHTTPClient::complete(Request &r, int err, timing_t now, bool final) {
     sink->record(err ? 0 : r.sts, now - r.queued,
 	r.sentbody + r.bodyprogress(), err ? 0 : r.sz);
     release();
     r.sockerr = err;
-    if (r.resend())
+    if (!final && r.resend())
 	return;
 
     const DispatchCallback co = exchange(r.caller, {});
@@ -1385,12 +1425,15 @@ void AsyncHTTPClient::connect(void) {
     via = proxyptr();
     state = Connecting;
     cstart = Timing::now();
-    if (via)
+    if (via) {
+	if (dns)	// TLS through the tunnel names the origin
+	    addr.requestedhost(name);
 	sock.connect(via->addr, cto);
-    else if (dns)
+    } else if (dns) {
 	dns->lookup({ intake, Intake::resolved }, tstringtoastring(name), port);
-    else
+    } else {
 	sock.connect(addr, cto);
+    }
 }
 
 void AsyncHTTPClient::connected(void) {
@@ -1527,6 +1570,19 @@ void AsyncHTTPClient::down(int err, Down how) {
 }
 
 void AsyncHTTPClient::drain(void) {
+    if (intake_all() && state == Open && !growing)
+	io(false);
+    if (!pending)
+	delete this;
+}
+
+void AsyncHTTPClient::enqueue(Request &r) {
+    wq.push_back(&r);
+    if (state == Closed)
+	connect();
+}
+
+bool AsyncHTTPClient::intake_all(void) {
     Request *r = inbox.exchange(nullptr, memory_order_acquire);
     Request *fifo = nullptr;
     const bool added = r != nullptr;
@@ -1542,16 +1598,7 @@ void AsyncHTTPClient::drain(void) {
 	fifo = r->qnext;
 	enqueue(*r);
     }
-    if (added && state == Open && !growing)
-	io(false);
-    if (!pending)
-	delete this;
-}
-
-void AsyncHTTPClient::enqueue(Request &r) {
-    wq.push_back(&r);
-    if (state == Closed)
-	connect();
+    return added;
 }
 
 AsyncHTTPClient::Flow AsyncHTTPClient::finish(Request &r) {
