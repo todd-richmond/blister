@@ -1081,7 +1081,7 @@ int tmain(int argc, const tchar * const argv[]) {
     const tchar *host = nullptr;
     int i;
     const tchar *path = T("echo this short test string as quickly as possible");
-    Sockaddr sa;
+    Sockaddr bound, sa;
     uint sockets = 20, threads = 20;
     unique_ptr<AsyncPool> apool;
     unique_ptr<SyncPool> spool;
@@ -1180,7 +1180,7 @@ int tmain(int argc, const tchar * const argv[]) {
 	    return 1;
 	}
     }
-    if (server && !ht.listen(sa)) {
+    if (server && !ht.listen(sa, &bound)) {
 	ht.stop();
 	return 1;
     }
@@ -1190,6 +1190,8 @@ int tmain(int argc, const tchar * const argv[]) {
 	dlog.flush();
 	if (sa.host() == T("*"))
 	    sa.host(T("localhost"));
+	else if (server)
+	    sa = bound;		// a name may resolve to unlistened addresses
 	config.set(T("connecttimeout"), (uint)tmt);
 	config.set(T("iotimeout"), (uint)tmt);
 	config.set(T("minconnections"), sockets);
