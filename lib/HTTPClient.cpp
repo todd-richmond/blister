@@ -1408,7 +1408,10 @@ void AsyncHTTPClient::complete(Request &r, int err, timing_t now, bool
     const DispatchCallback co = exchange(r.caller, {});
 
     if (!co.object()->grouped(sock)) {
-	co.ready();
+	if (inio)			// never inside the caller's submit()
+	    co.object()->call(co.callback());
+	else
+	    co.ready();
 	return;
     }
     // a caller in this group runs now and its resubmit skips the intake

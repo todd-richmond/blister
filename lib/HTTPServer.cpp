@@ -730,19 +730,18 @@ void HTTPServerSocket::senddone() {
 	readable(readhdrs, rto);
 }
 
-// REST resource: the first segment or api/[vN/]resource
+// REST resource: the first segment after any api/ and vN/
 string_view HTTPServerSocket::resource(string_view p) {
     size_t end;
 
     if (p.starts_with('/'))
 	p.remove_prefix(1);
+    if (p.starts_with("api/"))
+	p.remove_prefix(4);
     end = p.find('/');
-    if (p.starts_with("api/")) {
-	size_t next = p.find('/', end + 1);
-
-	if (next != p.npos && p[end + 1] == 'v' && isdigit((uchar)p[end + 2]))
-	    next = p.find('/', next + 1);
-	end = next;
+    if (end != p.npos && end > 1 && p[0] == 'v' && isdigit((uchar)p[1])) {
+	p.remove_prefix(end + 1);
+	end = p.find('/');
     }
     return p.substr(0, end);
 }

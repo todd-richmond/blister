@@ -600,7 +600,11 @@ private:
 	    DispatchClientSocket(parent), client(c) {}
 
 	DSP_DECLARE(IOSocket, ongrown) { client.grown(); }
-	DSP_DECLARE(IOSocket, onio) { client.io(); }
+	DSP_DECLARE(IOSocket, onio) {
+	    client.inio = true;
+	    client.io();
+	    client.inio = false;
+	}
 	DSP_DECLARE(IOSocket, onshake) { client.shake(); }
 
     protected:
@@ -685,6 +689,7 @@ private:
     unique_ptr<Resolver::Addr> dns;
     size_t dialed = 0;
     bool growing = false, inreserve = false;
+    bool inio = false;			// replies may run idle callers now
     atomic<Request *> inbox = nullptr;	// lock free LIFO, reversed by drain
     atomic<const DispatchObj *> incaller = nullptr;
     Intake &intake;
