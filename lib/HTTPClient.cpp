@@ -1374,9 +1374,9 @@ void AsyncHTTPClient::aborted(void) {
 	    dlogi(Log::mod(T("http")), Log::cmd(T("abort")), Log::kv(T("addr"),
 		addr.ipstr()));
 	    rq.erase(rit);
-	    complete(*r, ETIMEDOUT, Timing::now(), true);
 	    // its response may still arrive: pipelined requests replay
 	    down(ECONNABORTED, Down::Resend);
+	    complete(*r, ETIMEDOUT, Timing::now(), true);
 	}
     }
     if (added && state == Open && !growing)

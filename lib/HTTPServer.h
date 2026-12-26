@@ -81,8 +81,9 @@ protected:
     void error(uint sts, bool close = false);
     void error(uint sts, const char *errstr, bool close = false);
     void keepalive(void);
-    void reply(const char *data = nullptr, ulong len = (ulong)-1);
+    void reply(const char *data, ulong len);
     void reply(int fd, ulong sz);
+    void reply(string_view sv = {}) { reply(sv.data(), (ulong)sv.size()); }
     void reply(uint sts) { status(sts, {}); reply(); }
     void sendmetrics(bool close = false);
     // empty mime omits Content-Type; empty str uses statusmsg()

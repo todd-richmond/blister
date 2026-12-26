@@ -548,7 +548,7 @@ protected:
 
     private:
 	bool blck = true, own;
-	mutable int err = 0;
+	mutable atomic<int> err = 0;
 	SocketLayer *layer = nullptr;
 	string path;
 	uint rto = SOCK_INFINITE, wto = SOCK_INFINITE;

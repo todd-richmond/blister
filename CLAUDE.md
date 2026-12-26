@@ -9,6 +9,7 @@ Blister: cross-platform C++ async I/O library. Class/API index: `lib/README.md`;
 - Use `cmake -S . -B "$TMPDIR/<build>"`; `cmake <repo>` from elsewhere can pick up the in-source cache.
 - Use separate scratch builds for `-DCHECK_TSAN=thread` and `-DCHECK_TSAN=address,undefined`. Do not enable static analysis unless asked.
 - If a build fails with intermittent `.gch: Permission denied` or jobserver errors, rerun `make -j4`.
+- `build/build` also configures a clang compile database in `.cache/clang` (editor clang-tidy only; GCC's predefined macros and headers break clang). `compile_commands.json` stays the GCC build's.
 - Use `compile_commands.json` and `CMakeCache.txt` for exact compiler, flags, and OpenSSL paths. OpenSSL ≥3.5 is optional on Unix. Windows 11+ uses SChannel; don't claim native verification from Linux.
 
 ## Simplicity

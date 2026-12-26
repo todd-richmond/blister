@@ -76,6 +76,12 @@ if(TLS_LIBS)
     add_test(NAME EchoTestTLS COMMAND echotest -l 100000 -ssl)
     add_test(NAME HTTPTestTLS COMMAND httptest -l 100000 -ssl)
     add_test(NAME HTTPTestTLSFast COMMAND httptest -l 100000 -f -ssl)
+    if(CHECK_TSAN)
+	# libcrypto's lock-free ossl_ht_get() reads race with inserts under TSAN
+	set_tests_properties(EchoTestTLS HTTPTestTLS HTTPTestTLSFast PROPERTIES
+	    ENVIRONMENT
+	    "TSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/.tsan-suppressions")
+    endif()
 endif()
 
 if(COMPILE_PCH)

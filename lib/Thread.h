@@ -821,8 +821,11 @@ private:
     }
 };
 
+inline void msleep(ulong msec) {
+    this_thread::sleep_for(chrono::milliseconds(msec));
+}
+
 #ifdef _WIN32
-#define msleep(msec)	Sleep(msec)
 
 class BLISTER Event: nocopy {
 public:
@@ -916,10 +919,6 @@ private:
 
 #else
 
-inline void msleep(ulong msec) {
-    this_thread::sleep_for(chrono::milliseconds(msec));
-}
-
 #include <sys/ipc.h>
 #include <sys/sem.h>
 
@@ -998,7 +997,7 @@ class ThreadGroup;
 
 using ThreadRoutine = int (*)(void *userdata);
 
-enum ThreadState: uint8_t { Init, Running, Suspended, Terminated };
+enum ThreadState: uint8_t { Init, Running, Terminated };
 
 /*
  * manage OS native threads. ~Thread() waits for a started OS thread, so it must
@@ -1034,11 +1033,9 @@ public:
     }
 
     bool priority(int pri = 0);			// -20 -> 20
-    bool resume(void);
-    bool start(uint stacksz = 0, ThreadGroup *tg = nullptr, bool suspend =
-	false);
+    bool start(uint stacksz = 0, ThreadGroup *tg = nullptr);
     bool start(ThreadRoutine main, void *data = nullptr, uint stacksz = 0,
-	ThreadGroup *tg = nullptr, bool suspend = false);
+	ThreadGroup *tg = nullptr);
     bool stop(void);
     bool wait(ulong timeout = INFINITE);
     static void thread_cleanup(void *data, ThreadLocalFree func);
@@ -1059,13 +1056,13 @@ private:
     mutable Lock lck;
     ThreadRoutine main = nullptr;
     int retval = 0;
-    uint stacksize = 0;
     bool joining = false;		// a wrapped thread may only be joined once
     FastSemaphore started;
     atomic<ThreadState> state { Init };
 
     void clear(void);
-    bool launch(Locker &lkr);
+    bool launch(uint stacksz);
+    void reap(void);
     void setState(ThreadState s) { state.store(s, memory_order_release); }
     static int init(void *thisp);
     static THREAD_FUNC thread_init(void *thisp);
@@ -1086,18 +1083,12 @@ public:
 
     static ThreadGroup MainThreadGroup;
 
-    ulong getId(void) const { return id; }
     const Thread &getMainThread(void) const { return master; }
     size_t size(void) const { Locker lkr(cvlck); return threads.size(); }
 
-    friend bool operator ==(const ThreadGroup &a, const ThreadGroup &b) {
-	return a.id == b.id;
-    }
-
     void priority(int pri = 0);
     void remove(Thread &thread);
-    bool resume(void) { return master.resume(); }
-    bool start(uint stacksz = 0, bool suspend = false);
+    bool start(uint stacksz = 0);
     void stop(void);
     // only the caller may delete returned Thread
     Thread *wait(ulong msec = INFINITE, bool all = false);
@@ -1107,20 +1098,16 @@ public:
 
 protected:
     void notify(const Thread &thread);
-    virtual void onResume(void) {}
     virtual int onStart(void) { return -1; }
     virtual void onStop(void) {}
-    virtual void onSuspend(void) {}
 
 private:
     Condvar cv { cvlck };
     mutable Lock cvlck;
-    ulong id = ++next_id;
     const Thread *pinned = nullptr;
     set<Thread *> threads;
     // last since it is destroyed first and its destructor uses the above
     Thread master;
-    static atomic_ulong next_id;
 
     template<class F> void control(F func);
     static int init(void *thisp);

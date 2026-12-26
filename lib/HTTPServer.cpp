@@ -756,8 +756,6 @@ void HTTPServerSocket::reply(const char *p, ulong len) {
     const string_view body(ss.view());
     const usec_t elapsed = uticks() - begin;
 
-    if (len == (ulong)-1)
-	len = p ? (ulong)strlen(p) : 0;
     if (!nolen)
 	hdrs.writev("Content-Length: ", (ullong)body.size() + len, CRLF);
     hdrs.write(CRLF);
@@ -841,7 +839,6 @@ void HTTPServerSocket::reply(int fd, ulong len) {
     fmap = (char *)p;
 #endif
     fmapsz = len;
-    // coverity[string_null : FALSE ]
     reply(fmap, len);
 }
 

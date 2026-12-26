@@ -91,7 +91,6 @@ void WINAPI ThreadLocalKey::destroy(void *data) {
 }
 #endif
 
-atomic_ulong ThreadGroup::next_id;
 ThreadGroup ThreadGroup::MainThreadGroup;
 #ifdef _WIN32
 // GetCurrentThread() is a pseudo-handle that names whichever thread uses it
@@ -460,6 +459,7 @@ Thread::~Thread() {
     // clear() runs on the OS thread and touches this until it unlocks
     while (hdl && getId() != NOID && this != current())
 	cv.wait();
+    reap();
 
     ThreadGroup *g = group;
 
@@ -470,23 +470,32 @@ Thread::~Thread() {
 	flocal.run();
 }
 
-// set state and notify threadgroup before hdl clears so wait() cannot release
-// the Thread or its group while notify() is still running
+// set state and notify threadgroup under lck so wait() cannot release the
+// Thread or its group while notify() runs. POSIX keeps hdl for reap() to join
+// so no exiting thread still holds its TLS when the process ends
 void Thread::clear(void) {
     flocal.run();
     curthread = nullptr;
     lck.lock();
-#ifdef _WIN32
-    CloseHandle(hdl);
-#else
-    pthread_detach(hdl);
-#endif
     id.store(NOID, memory_order_release);
     setState(Terminated);
     group->notify(*this);
+#ifdef _WIN32
+    CloseHandle(hdl);
     hdl = 0;
+#endif
     cv.broadcast();
     lck.unlock();
+}
+
+// enter locked: after clear() only the OS thread's exit remains to wait for
+void Thread::reap(void) {
+#ifndef _WIN32
+    if (hdl && main && getId() == NOID) {
+	(void)pthread_join(hdl, nullptr);
+	hdl = 0;
+    }
+#endif
 }
 
 // exit thread cleanly - called by itself
@@ -564,15 +573,14 @@ THREAD_FUNC Thread::thread_init(void *arg) {
 }
 
 // create Thread and have it call ThreadMain()
-bool Thread::start(uint stacksz, ThreadGroup *tg, bool suspend) {
-    return start(init, this, stacksz, tg, suspend);
+bool Thread::start(uint stacksz, ThreadGroup *tg) {
+    return start(init, this, stacksz, tg);
 }
 
 // create Thread and start it running at a given function
-// a suspended Thread has no OS thread until resume()
-// the group sees the Thread only once it is Suspended or running with an id
-bool Thread::start(ThreadRoutine func, void *arg, uint stacksz, ThreadGroup *tg,
-    bool suspend) {
+// the group sees the Thread only once it is running with an id
+bool Thread::start(ThreadRoutine func, void *arg, uint stacksz,
+    ThreadGroup *tg) {
     ThreadGroup *g = ThreadGroup::resolve(tg);
     Locker lkr(lck);
     // a stopped Thread keeps hdl until its OS thread exits
@@ -580,6 +588,7 @@ bool Thread::start(ThreadRoutine func, void *arg, uint stacksz, ThreadGroup *tg,
 	return (getState() != Terminated && getState() != Init) || hdl;
     };
 
+    reap();
     if (busy())
 	return false;
     if (group) {			// restart: leave the old group first
@@ -594,24 +603,25 @@ bool Thread::start(ThreadRoutine func, void *arg, uint stacksz, ThreadGroup *tg,
     group = g;
     argument = arg;
     main = func;
-    stacksize = stacksz;
-    if (suspend)
-	setState(Suspended);
-    else if (!launch(lkr))
+    if (!launch(stacksz)) {
+	setState(Init);
+	group = nullptr;
+	lkr.unlock();
+	g->remove(*this);
 	return false;
+    }
     ThreadGroup::add(*this, g);
     return true;
 }
 
 // create the OS thread
-bool Thread::launch(Locker &lkr) {
+bool Thread::launch(uint stacksz) {
 #ifdef _WIN32
     uint tid;
 
-    hdl = (HANDLE)_beginthreadex(NULL, stacksize, thread_init, this, 0, &tid);
+    hdl = (HANDLE)_beginthreadex(NULL, stacksz, thread_init, this, 0, &tid);
 #else
     pthread_attr_t attr;
-    uint stacksz = stacksize;
 
     pthread_attr_init(&attr);
     if (stacksz) {
@@ -627,24 +637,10 @@ bool Thread::launch(Locker &lkr) {
 	hdl = 0;
     pthread_attr_destroy(&attr);
 #endif
-    if (hdl) {
-	started.acquire();
-	return true;
-    }
-    ThreadGroup *g = group;
-
-    setState(Init);
-    group = nullptr;
-    lkr.unlock();
-    g->remove(*this);
-    return false;
-}
-
-// start a Thread created suspended
-bool Thread::resume(void) {
-    Locker lkr(lck);
-
-    return getState() == Suspended && launch(lkr);
+    if (!hdl)
+	return false;
+    started.acquire();
+    return true;
 }
 
 // onStop() runs unlocked so overrides may call back into the Thread
@@ -654,15 +650,8 @@ bool Thread::stop(void) {
     onStop();
 
     Locker lkr(lck);
-    ThreadState s = getState();
 
-    if (s != Terminated) {
-	setState(Terminated);
-	if (s == Suspended) {		// no thread exists to report exit
-	    group->notify(*this);
-	    cv.broadcast();
-	}
-    }
+    setState(Terminated);
     return true;
 }
 
@@ -673,7 +662,8 @@ bool Thread::wait(ulong timeout) {
     msec_t end;
     ulong left = timeout;
 
-    if (!hdl || getState() == Init || getState() == Suspended)
+    reap();
+    if (!hdl || getState() == Init)
 	return true;
     if (!timeout || this == current())
 	return false;
@@ -801,8 +791,8 @@ void ThreadGroup::remove(Thread &thread) {
     threads.erase(&thread);
 }
 
-bool ThreadGroup::start(uint stacksz, bool suspend) {
-    return master.start(init, this, stacksz, this, suspend);
+bool ThreadGroup::start(uint stacksz) {
+    return master.start(init, this, stacksz, this);
 }
 
 void ThreadGroup::stop(void) {

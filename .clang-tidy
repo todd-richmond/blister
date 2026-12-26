@@ -27,6 +27,7 @@ Checks: >
   -bugprone-suspicious-string-compare,
   -bugprone-suspicious-stringview-data-usage,
   -bugprone-switch-missing-default-case,
+  -bugprone-throwing-static-initialization,
   -bugprone-unchecked-string-to-number-conversion,
   -bugprone-unhandled-exception-at-new,
   -bugprone-unsafe-functions,

@@ -38,6 +38,13 @@ else
     set -x
     [ -f Makefile ] && make distclean > /dev/null 2>&1
     $CMAKE -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON $CHECK_ARGS $@ . || exit 1
+    # clang compile database for editor analysis: GCC predefined macros and
+    # headers confuse clang-tidy. Configure only, nothing is built
+    if which clang++ > /dev/null 2>&1; then
+	$CMAKE -S . -B .cache/clang -DCOMPILE_LLVM=ON -DCOMPILE_PCH=OFF \
+	    -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} \
+	    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON > /dev/null
+    fi
 fi
 make -j8
 

@@ -58,7 +58,7 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
   - Async `vrfy` checks recipients without a transaction; `ehlo`/`helo`/`lhlo`, `auth`, `xclient`, `cmd`, `rset` and `quit` also take a callback.
   - With a `Resolver`, `connect` resolves a host and `mx` fails over across exchangers (RFC 5321); an exchanger list skips the lookup.
 - [TLSSocket.h](TLSSocket.h)
-  - `TLSContext` attaches TLS; `TLSContext::Info` has session details. Clients verify by default (`tls.verify`); `tls.sshkey=false` self-signs an ephemeral key instead of `~/.ssh/id_*`.
+  - `TLSContext` attaches TLS; `TLSContext::Info` has session details. Clients verify by default (`tls.verify`); `tls.sshkey=false` self-signs an ephemeral key instead of `~/.ssh/id_*`; `tls.keyalg` picks it (`EC` default, `ED25519`, `ED448`, `ML-DSA-44/65/87`; ML-DSA needs peers that verify it).
   - `HTTPTLSServer`, `HTTPTLSClient`, and `AsyncHTTPTLSClient` add HTTPS; TLS defaults on for https URLs and ports 443 and 8443.
   - `SMTPTLSClientT` backs `SMTPTLSClient` and `AsyncSMTPTLSClient` (trailing `TLSContext &`). Port 465 defaults to implicit TLS and 587 to STARTTLS; set `tls()` or `starttls(bool)`. Async handshakes and STARTTLS don't block.
 

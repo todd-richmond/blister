@@ -449,6 +449,9 @@ int Dispatcher::onStart() {
     msec_t now;
 
     nosigpipe();
+#if defined(DSP_DEVPOLL) || defined(DSP_EPOLL) || defined(DSP_KQUEUE)
+    closefds();
+#endif
 #if defined(DSP_POLL) || defined(DSP_DEVPOLL)
     Sockaddr addr(T("localhost")), raddr, waddr;
     Socket asock(SOCK_STREAM);
@@ -506,14 +509,13 @@ int Dispatcher::onStart() {
     RETRY(pwrite(evtfd, &evts[0], sizeof (evts[0]), 0));
 #elif defined(DSP_EPOLL)
     if ((wfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) == -1) {
-	close(evtfd);
+	closefds();
 	return -1;
     }
     evts[0].events = EPOLLIN;
     RETRY(nevts = epoll_ctl(evtfd, EPOLL_CTL_ADD, wfd, evts));
     if (UNLIKELY(nevts == -1)) {
-	close(wfd);
-	close(evtfd);
+	closefds();
 	return -1;
     }
 #endif
@@ -608,12 +610,6 @@ int Dispatcher::onStart() {
     }
     polling.store(false, memory_order_release);
     cleanup();
-#ifdef DSP_EPOLL
-    close(wfd);
-#endif
-#ifndef DSP_POLL
-    close(evtfd);
-#endif
     return 0;
 }
 
@@ -652,6 +648,21 @@ void Dispatcher::cleanup(void) {
     }
     zpending.store(false, memory_order_relaxed);
 }
+
+#if defined(DSP_DEVPOLL) || defined(DSP_EPOLL) || defined(DSP_KQUEUE)
+void Dispatcher::closefds(void) {
+#ifdef DSP_EPOLL
+    if (wfd != -1) {
+	close(wfd);
+	wfd = -1;
+    }
+#endif
+    if (evtfd != -1) {
+	close(evtfd);
+	evtfd = -1;
+    }
+}
+#endif
 
 // enter and leave locked
 void Dispatcher::reap(DispatchObj &obj) {
@@ -969,6 +980,9 @@ void Dispatcher::onStop() {
 	    wakeup(0);
 	    msleep(1);
 	}
+#if defined(DSP_DEVPOLL) || defined(DSP_EPOLL) || defined(DSP_KQUEUE)
+	closefds(); // after the last wakeup() from this thread
+#endif
     }
 }
 

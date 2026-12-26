@@ -1,2 +1,5 @@
+CompileFlags:
+  CompilationDatabase: .cache/clang
+  Add: [-include, stdapi.h]
 Diagnostics:
   UnusedIncludes: None

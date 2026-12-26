@@ -656,7 +656,7 @@ tstring Socket::errstr(void) const {
 #ifdef _WIN32
     tchar buf[32];
 
-    tsprintf(buf, T("socket err %d"), sbuf->err);
+    tsprintf(buf, T("socket err %d"), (int)sbuf->err);
     return buf;
 #else
     return tstrerror(sbuf->err);

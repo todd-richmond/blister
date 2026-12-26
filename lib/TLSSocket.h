@@ -36,7 +36,9 @@ struct ssl_ctx_st;
  * makes a connected Socket TLS: run Socket::handshake() or
  * DispatchIOSocket::handshake() next. A server without tls.certfile
  * self-signs tls.keyfile, a PEM ~/.ssh/id_* key unless tls.sshkey is false,
- * or an ephemeral EC key (Windows: a persisted "Blister TLS" CNG key).
+ * or an ephemeral tls.keyalg key: EC (P-256, default), ED25519, ED448 or
+ * ML-DSA-44/65/87 (post-quantum; many peers can't verify it). Windows uses a
+ * persisted "Blister TLS" CNG key and rejects tls.keyalg.
  * Clients verify the peer's chain against the system or tls.cacert* CAs and
  * its host name or IP unless tls.verify is false and resume sessions per host
  * and peer address. init() may be called again to reload. Built without TLS,
@@ -56,7 +58,9 @@ public:
 	return ctx.load(memory_order_relaxed) != nullptr;
     }
     // layer() with the peer's SNI, then a blocking handshake
-    bool handshake(Socket &s, const Sockaddr &peer) const;
+    bool handshake(Socket &s, const Sockaddr &peer) const {
+	return layer(s, sni(peer).c_str()) && s.handshake() > 0;
+    }
     bool init(const Config &cfg, const tchar *sect, tstring &err);
     // host is the client SNI and verified name
     bool layer(Socket &s, const tchar *host = nullptr) const;
@@ -66,7 +70,9 @@ public:
     static TLSContext &client(void);
     static Info info(const Socket &s);
     // requested host name for SNI, empty for an address without one
-    static tstring sni(const Sockaddr &sa);
+    static const tstring &sni(const Sockaddr &sa) {
+	return sa.requestedhost();
+    }
 
 private:
 #ifdef _WIN32

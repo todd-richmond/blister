@@ -22,8 +22,8 @@
 #pragma comment(lib, "crypto")
 #pragma comment(lib, "ssl")
 #endif
-#ifndef BLISTER_TLS
-#elif defined(_WIN32)
+#ifdef BLISTER_TLS
+#ifdef _WIN32
 #include <fstream>
 #define SCHANNEL_USE_BLACKLISTS
 #define SECURITY_WIN32
@@ -43,23 +43,9 @@
 #include <openssl/x509v3.h>
 #include <unordered_map>
 #endif
+#endif
 #include "Log.h"
 #include "TLSSocket.h"
-
-#ifdef BLISTER_TLS
-static constexpr long CERTDAYS = 3650;	// self-signed: init() never renews
-
-// TLS 1.x minor version or -1
-static int protomin(const tstring &ver) {
-    static constexpr const tchar *vers[] = {
-	T("TLSv1_0"), T("TLSv1_1"), T("TLSv1_2"), T("TLSv1_3")
-    };
-    const auto *const it = ranges::find(vers, ver);
-
-    return ver.empty() ? 0 : it == ranges::end(vers) ? -1 :
-	(int)(it - ranges::begin(vers));
-}
-#endif
 
 #ifndef BLISTER_TLS
 // built without SChannel or OpenSSL: TLS requests fail
@@ -85,7 +71,21 @@ bool TLSContext::layer(Socket &s, const tchar *) const { // NOSONAR
     return false;
 }
 
-#elif defined(_WIN32)
+#else
+static constexpr long CERTDAYS = 3650;	// self-signed: init() never renews
+
+// TLS 1.x minor version or -1
+static int protomin(const tstring &ver) {
+    static constexpr const tchar *vers[] = {
+	T("TLSv1_0"), T("TLSv1_1"), T("TLSv1_2"), T("TLSv1_3")
+    };
+    const auto *const it = ranges::find(vers, ver);
+
+    return ver.empty() ? 0 : it == ranges::end(vers) ? -1 :
+	(int)(it - ranges::begin(vers));
+}
+
+#ifdef _WIN32
 static constexpr ulong INBUF = 32 * 1024; // over one maximum TLS record
 static constexpr wchar_t KEYNAME[] = L"Blister TLS";
 static constexpr ulong RECORDS = 4; // encrypted per send
@@ -306,6 +306,11 @@ private:
     }
 };
 
+static void ctxfree(SChannelCreds *c) {
+    if (c && c->release())
+	delete c;
+}
+
 // 0 or the chain and name policy error
 static DWORD verifychain(const SChannelCreds &c, PCCERT_CONTEXT cert,
     const wchar_t *name, bool client) {
@@ -353,8 +358,7 @@ public:
     ~TLSLayer() override {
 	if (SecIsValidHandle(&ctxt))
 	    DeleteSecurityContext(&ctxt);
-	if (creds->release())
-	    delete creds;
+	ctxfree(creds);
     }
 
     tstring errstr(void) const override { return tlserr; }
@@ -373,11 +377,19 @@ public:
 private:
     friend class TLSContext;
 
-    void append(const void *p, ulong len);
+    void append(const void *p, ulong len) {
+	reserve(olen + len);
+	memcpy(obuf.get() + olen, p, len);	// NOSONAR: reserved above
+	olen += len;
+    }
     bool checkpeer(void);
     void compact(void);
     SECURITY_STATUS decrypt(void);
-    long fail(const Socket &s, const tstring &err);
+    long fail(const Socket &s, const tstring &err) {
+	tlserr = err;
+	s.err(EPROTO);
+	return -1;
+    }
     long flush(const Socket &s);
     long recvmore(const Socket &s);
     void reserve(ulong cap);
@@ -397,12 +409,6 @@ private:
     tstring tlserr, verify, verifyerr;
     ulong xlen = 0, xoff = 0;
 };
-
-void TLSLayer::append(const void *p, ulong len) {
-    reserve(olen + len);
-    memcpy(obuf.get() + olen, p, len);	// NOSONAR: reserved above
-    olen += len;
-}
 
 // chain and name check that only rejects when verifying
 bool TLSLayer::checkpeer(void) {
@@ -465,12 +471,6 @@ SECURITY_STATUS TLSLayer::decrypt(void) {
     if (!dlen)
 	compact();
     return st;
-}
-
-long TLSLayer::fail(const Socket &s, const tstring &err) {
-    tlserr = err;
-    s.err(EPROTO);
-    return -1;
 }
 
 long TLSLayer::flush(const Socket &s) {
@@ -728,7 +728,7 @@ ssize_t TLSLayer::write(const Socket &s, const iovec *iov, int count) {
     }
 }
 
-static SChannelCreds *newcreds(const Config &cfg, const tchar *sect,
+static SChannelCreds *newctx(const Config &cfg, const tchar *sect,
     bool server, bool verify, tstring &err, tstring &keysrc) {
     auto c = make_unique<SChannelCreds>();
     tstring cafile = cfg.get(T("tls.cacertfile"), nullptr, sect);
@@ -747,7 +747,7 @@ static SChannelCreds *newcreds(const Config &cfg, const tchar *sect,
 
     for (const tchar *key : { T("tls.cacertpath"), T("tls.cipherlist"),
 	T("tls.ciphersuites"), T("tls.crlpath"), T("tls.groups"),
-	T("tls.keyfile"), T("tls.options") }) {
+	T("tls.keyalg"), T("tls.keyfile"), T("tls.options") }) {
 	if (!cfg.get(key, nullptr, sect).empty()) {
 	    err = key;
 	    err += T(" is not supported by SChannel");
@@ -802,33 +802,6 @@ static SChannelCreds *newcreds(const Config &cfg, const tchar *sect,
 	nullptr, nullptr, &c->h, nullptr)) != SEC_E_OK)
 	return fail(T("cannot create TLS credentials"), st);
     return c.release();
-}
-
-TLSContext::~TLSContext() {
-    if (SChannelCreds *c = ctx.load(memory_order_relaxed); c && c->release())
-	delete c;
-}
-
-bool TLSContext::init(const Config &cfg, const tchar *sect, tstring &err) {
-    SChannelCreds *c = nullptr, *old;
-    tstring keysrc;
-    const bool verify = !srv && cfg.get(T("tls.verify"), true, sect);
-
-    err.clear();
-    if (!srv || cfg.get(T("tls.enable"), false, sect)) {
-	if ((c = newcreds(cfg, sect, srv, verify, err, keysrc)) == nullptr)
-	    return false;
-	if (srv)
-	    dlogi(Log::mod(sect ? sect : T("tls")), Log::cmd(T("tls")),
-		Log::kv(T("key"), keysrc));
-    }
-    // live layers hold their own reference
-    lock.lock();
-    old = ctx.exchange(c, memory_order_relaxed);
-    lock.unlock();
-    if (old && old->release())
-	delete old;
-    return true;
 }
 
 TLSContext::Info TLSContext::info(const Socket &s) {
@@ -888,8 +861,7 @@ bool TLSContext::layer(Socket &s, const tchar *host) const {
     // no name: the cert must list the peer IP
     if (!srv && name.empty() && c->verify) {
 	if (!s.peername(sa) || (name = sa.ip()).empty()) {
-	    if (c->release())
-		delete c;
+	    ctxfree(c);
 	    s.err(EPROTO);
 	    return false;
 	}
@@ -908,6 +880,19 @@ using ctx_ptr = unique_ptr<SSL_CTX, sslfree<SSL_CTX, SSL_CTX_free>>;
 using key_ptr = unique_ptr<EVP_PKEY, sslfree<EVP_PKEY, EVP_PKEY_free>>;
 using name_ptr = unique_ptr<X509_NAME, sslfree<X509_NAME, X509_NAME_free>>;
 using x509_ptr = unique_ptr<X509, sslfree<X509, X509_free>>;
+
+static constexpr auto ctxfree = SSL_CTX_free;
+static BIO_METHOD *biometh;
+static atomic_bool sslinit;
+
+// newctx() skips OpenSSL's atexit cleanup: fini runs after static destructors
+// so live sockets in static objects never see a freed BIO method
+__attribute__((destructor)) static void sslfini(void) {
+    if (!sslinit.load(memory_order_relaxed))
+	return;
+    BIO_meth_free(biometh);
+    OPENSSL_cleanup();
+}
 
 // drain the thread's OpenSSL error queue
 static tstring sslerrors(void) {
@@ -945,8 +930,12 @@ static EVP_PKEY *readkey(const char *path) {
     return key;
 }
 
+// tls.keyalg values: all but EC take no keygen parameters
+static constexpr const char *ephkeys[] = { "EC", "ED25519", "ED448",
+    "ML-DSA-44", "ML-DSA-65", "ML-DSA-87" };
+
 // PEM ~/.ssh keys, else ephemeral: OpenSSL can't parse OPENSSH format keys
-static EVP_PKEY *defaultkey(tstring &src, bool ssh) {
+static EVP_PKEY *defaultkey(tstring &src, bool ssh, const string &alg) {
     const char *home = ssh ? getenv("HOME") : nullptr;
 
     if (home) {
@@ -961,7 +950,9 @@ static EVP_PKEY *defaultkey(tstring &src, bool ssh) {
 	}
     }
     src = T("ephemeral");
-    return EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
+    return alg == ephkeys[0] ?
+	EVP_PKEY_Q_keygen(nullptr, nullptr, alg.c_str(), "P-256") :
+	EVP_PKEY_Q_keygen(nullptr, nullptr, alg.c_str());
 }
 
 static X509 *selfsign(EVP_PKEY *key) {
@@ -995,9 +986,8 @@ static X509 *selfsign(EVP_PKEY *key) {
     X509_EXTENSION_free(ext);
     if (!added)
 	return nullptr;
-    // EdDSA signs without a separate digest
-    if (!X509_sign(x.get(), key, EVP_PKEY_is_a(key, "ED25519") ||
-	EVP_PKEY_is_a(key, "ED448") ? nullptr : EVP_sha256()))
+    // null digest: the key type's default (SHA-256 for EC/RSA, none for EdDSA)
+    if (!X509_sign(x.get(), key, nullptr))
 	return nullptr;
     return x.release();
 }
@@ -1020,12 +1010,21 @@ public:
     long handshake(const Socket &s) override;
     ssize_t read(const Socket &s, void *buf, ulong len) override;
     static bool setfd(SSL *ssl, int fd);
-    void shutdown(void) override;
+    // one-way close_notify: don't wait for the peer's
+    void shutdown(void) override {
+	if (SSL_is_init_finished(ssl))
+	    (void)SSL_shutdown(ssl);
+	ERR_clear_error();
+    }
     uint state(void) const override {
 	return (flags & ~Partial) | (!(flags & Partial) && SSL_has_pending(ssl)
 	    ? (uint)Pending : 0U);
     }
-    ssize_t write(const Socket &s, const iovec *iov, int count) override;
+    ssize_t write(const Socket &s, const iovec *iov, int count) override {
+	if (count > 1)
+	    return gather(s, iov, count);
+	return iov[0].iov_len ? send(s, iov[0].iov_base, iov[0].iov_len) : 0;
+    }
 
     string key; // client session cache key
     SSL *const ssl;
@@ -1044,10 +1043,14 @@ private:
     long fail(const Socket &s, int ret, Op op);
     __attribute__((noinline)) ssize_t gather(const Socket &s, const iovec *iov,
 	int count);
+    long send(const Socket &s, const void *buf, ulong len);
     static long onread(BIO *b, int op, const char *, size_t len, int, long,
 	int ret, size_t *done);
-    long send(const Socket &s, const void *buf, ulong len);
-    static long sockctrl(BIO *b, int cmd, long, void *);
+    // EOF enables SSL_OP_IGNORE_UNEXPECTED_EOF; a failed flush fails writes
+    static long sockctrl(BIO *b, int cmd, long, void *) {
+	return cmd == BIO_CTRL_EOF ? BIO_test_flags(b, BIO_FLAGS_IN_EOF) != 0 :
+	    cmd == BIO_CTRL_FLUSH;
+    }
     static int sockread(BIO *b, char *buf, size_t len, size_t *done);
     static int sockwrite(BIO *b, const char *buf, size_t len, size_t *done);
 
@@ -1146,7 +1149,7 @@ bool TLSLayer::setfd(SSL *ssl, int fd) {
 	    BIO_meth_set_read_ex(m, sockread);
 	    BIO_meth_set_write_ex(m, sockwrite);
 	}
-	return m;
+	return biometh = m;
     }();
     BIO *b;
 
@@ -1158,19 +1161,6 @@ bool TLSLayer::setfd(SSL *ssl, int fd) {
     BIO_set_init(b, 1);
     SSL_set_bio(ssl, b, b);
     return true;
-}
-
-// one-way close_notify: don't wait for the peer's
-void TLSLayer::shutdown(void) {
-    if (SSL_is_init_finished(ssl))
-	(void)SSL_shutdown(ssl);
-    ERR_clear_error();
-}
-
-// EOF lets SSL_OP_IGNORE_UNEXPECTED_EOF work and a failed flush fails writes
-long TLSLayer::sockctrl(BIO *b, int cmd, long, void *) {
-    return cmd == BIO_CTRL_EOF ? BIO_test_flags(b, BIO_FLAGS_IN_EOF) != 0 :
-	cmd == BIO_CTRL_FLUSH;
 }
 
 int TLSLayer::sockread(BIO *b, char *buf, size_t len, size_t *done) {
@@ -1207,12 +1197,6 @@ int TLSLayer::sockwrite(BIO *b, const char *buf, size_t len, size_t *done) {
  * retry after a block or short count rebuilds the same leading record as
  * SSL_write requires since grouping restarts at the first unsent iovec
  */
-ssize_t TLSLayer::write(const Socket &s, const iovec *iov, int count) {
-    if (count == 1)
-	return iov[0].iov_len ? send(s, iov[0].iov_base, iov[0].iov_len) : 0;
-    return gather(s, iov, count);
-}
-
 ssize_t TLSLayer::gather(const Socket &s, const iovec *iov, int count) {
     char buf[8192];
     ssize_t out = 0, ret = 0;
@@ -1283,7 +1267,8 @@ private:
 	if (l->key.empty() || !SSL_SESSION_is_resumable(sess))
 	    return 0;
 	sc->lock.lock();
-	if (sc->sessions.size() >= MAXSESSIONS)
+	if (sc->sessions.size() >= MAXSESSIONS &&
+	    !sc->sessions.contains(l->key))
 	    sc->clear();
 	if (auto [it, added] = sc->sessions.try_emplace(l->key, sess); !added) {
 	    SSL_SESSION_free(it->second);
@@ -1309,7 +1294,8 @@ private:
 	return idx;
     }
 
-    static constexpr size_t MAXSESSIONS = 1024;
+    // clearing at the cap drops every peer: leave room above 4000 sessions
+    static constexpr size_t MAXSESSIONS = 8192;
 
     RWLock lock;
     unordered_map<string, SSL_SESSION *, strhash, streq> sessions;
@@ -1317,14 +1303,14 @@ private:
 
 static SSL_CTX *newctx(const Config &cfg, const tchar *sect, bool server,
     bool verify, tstring &err, tstring &keysrc) {
-    ctx_ptr ctx(SSL_CTX_new(server ? TLS_server_method() :
-	TLS_client_method()));
+    ctx_ptr ctx;
     string cafile = confstr(cfg, T("tls.cacertfile"), sect);
     string capath = confstr(cfg, T("tls.cacertpath"), sect);
     string certfile = confstr(cfg, T("tls.certfile"), sect);
     string ciphers = confstr(cfg, T("tls.cipherlist"), sect);
     string crlpath = confstr(cfg, T("tls.crlpath"), sect);
     string groups = confstr(cfg, T("tls.groups"), sect);
+    string keyalg = tstringtoastring(cfg.get(T("tls.keyalg"), T("EC"), sect));
     string keyfile = confstr(cfg, T("tls.keyfile"), sect);
     tstring minver = cfg.get(T("tls.proto_min"), T("TLSv1_2"), sect);
     string suites = confstr(cfg, T("tls.ciphersuites"), sect);
@@ -1340,6 +1326,9 @@ static SSL_CTX *newctx(const Config &cfg, const tchar *sect, bool server,
 	return nullptr;
     };
 
+    OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr);
+    sslinit.store(true, memory_order_relaxed);
+    ctx.reset(SSL_CTX_new(server ? TLS_server_method() : TLS_client_method()));
     if (!ctx)
 	return fail(T("cannot create TLS context"));
     if (ver < 0)
@@ -1349,13 +1338,11 @@ static SSL_CTX *newctx(const Config &cfg, const tchar *sect, bool server,
     SSL_CTX_set_options(ctx.get(), SSL_OP_ALL | SSL_OP_IGNORE_UNEXPECTED_EOF |
 	SSL_OP_NO_RENEGOTIATION | (cfg.get(T("tls.ktls"), false, sect) ?
 	SSL_OP_ENABLE_KTLS : 0) | cfg.get(T("tls.options"), (uint64_t)0, sect));
-    // idle servers free buffers; busy pooled clients avoid malloc per record
+    // idle sessions hold no record buffers; a 64KB read buffer was slower
     SSL_CTX_set_mode(ctx.get(), SSL_MODE_ENABLE_PARTIAL_WRITE |
-	SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | (server ?
-	SSL_MODE_RELEASE_BUFFERS : 0));
+	SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS);
     // fewer recvs: polls check SSL_has_pending for buffered records
     SSL_CTX_set_read_ahead(ctx.get(), 1);
-    SSL_CTX_set_default_read_buffer_len(ctx.get(), size_t{64} * 1024);
     if (!ciphers.empty() && !SSL_CTX_set_cipher_list(ctx.get(),
 	ciphers.c_str()))
 	return fail(T("invalid tls.cipherlist"));
@@ -1414,8 +1401,11 @@ static SSL_CTX *newctx(const Config &cfg, const tchar *sect, bool server,
 	    return ctx.release();
     }
     const string &kpath = keyfile.empty() ? certfile : keyfile;
+
+    if (kpath.empty() && !ranges::contains(ephkeys, keyalg))
+	return fail(T("invalid tls.keyalg"));
     key_ptr key(kpath.empty() ? defaultkey(keysrc, cfg.get(T("tls.sshkey"),
-	true, sect)) : readkey(kpath.c_str()));
+	true, sect), keyalg) : readkey(kpath.c_str()));
 
     if (!key || SSL_CTX_use_PrivateKey(ctx.get(), key.get()) != 1)
 	return fail(T("cannot load tls.keyfile"));
@@ -1436,42 +1426,6 @@ static SSL_CTX *newctx(const Config &cfg, const tchar *sect, bool server,
     if (SSL_CTX_check_private_key(ctx.get()) != 1)
 	return fail(T("TLS certificate and key mismatch"));
     return ctx.release();
-}
-
-TLSContext::~TLSContext() {
-    SSL_CTX_free(ctx.load(memory_order_relaxed));
-}
-
-static atomic_bool sslinit;
-
-// init() skips OpenSSL's atexit cleanup: fini runs after the static TLSContexts
-__attribute__((destructor)) static void sslfini(void) {
-    if (sslinit.load(memory_order_relaxed))
-	OPENSSL_cleanup();
-}
-
-bool TLSContext::init(const Config &cfg, const tchar *sect, tstring &err) {
-    tstring keysrc;
-    SSL_CTX *c = nullptr, *old;
-    const bool verify = !srv && cfg.get(T("tls.verify"), true, sect);
-
-    err.clear();
-    // static TLSContexts are freed after exit handlers run: see sslfini()
-    OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr);
-    sslinit.store(true, memory_order_relaxed);
-    if (!srv || cfg.get(T("tls.enable"), false, sect)) {
-	if ((c = newctx(cfg, sect, srv, verify, err, keysrc)) == nullptr)
-	    return false;
-	if (srv)
-	    dlogi(Log::mod(sect ? sect : T("tls")), Log::cmd(T("tls")),
-		Log::kv(T("key"), keysrc));
-    }
-    // live SSLs hold their own context reference
-    lock.lock();
-    old = ctx.exchange(c, memory_order_relaxed);
-    lock.unlock();
-    SSL_CTX_free(old);
-    return true;
 }
 
 TLSContext::Info TLSContext::info(const Socket &s) {
@@ -1552,7 +1506,9 @@ bool TLSContext::layer(Socket &s, const tchar *host) const {
 
 	SSL_set_connect_state(ssl);
 	if (*host) {
-	    SSL_set_tlsext_host_name(ssl, tchartoachar(host));
+	    // RFC 6066 bars IP literals from SNI; SSL_set1_host matches them
+	    if (Sockaddr ip; !ip.ip(host))
+		SSL_set_tlsext_host_name(ssl, tchartoachar(host));
 	    // no "f*.example.com" or CN fallback for certs without a SAN
 	    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
 		X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
@@ -1569,31 +1525,45 @@ bool TLSContext::layer(Socket &s, const tchar *host) const {
     s.layer(l);
     return true;
 }
-
 #endif
 
-WARN_PUSH_DISABLE(26403)
+TLSContext::~TLSContext() {
+    ctxfree(ctx.load(memory_order_relaxed));
+}
+
+bool TLSContext::init(const Config &cfg, const tchar *sect, tstring &err) {
+    decltype(ctx.load()) c = nullptr, old;
+    tstring keysrc;
+    const bool verify = !srv && cfg.get(T("tls.verify"), true, sect);
+
+    err.clear();
+    if (!srv || cfg.get(T("tls.enable"), false, sect)) {
+	if ((c = newctx(cfg, sect, srv, verify, err, keysrc)) == nullptr)
+	    return false;
+	if (srv)
+	    dlogi(Log::mod(sect ? sect : T("tls")), Log::cmd(T("tls")),
+		Log::kv(T("key"), keysrc));
+    }
+    // live layers hold their own context reference
+    lock.lock();
+    old = ctx.exchange(c, memory_order_relaxed);
+    lock.unlock();
+    ctxfree(old);
+    return true;
+}
+#endif
+
+// freed at exit: statics built before the first call can't use it in dtors
 TLSContext &TLSContext::client(void) {
-    // never freed so it outlives static objects using it
-    static TLSContext *tc = [] {
-	auto *c = new TLSContext(false);
+    static TLSContext tc(false);
+    [[maybe_unused]] static const bool ready = [] {
 	Config cfg;
 	tstring err;
 
-	(void)c->init(cfg, nullptr, err);
-	return c;
+	return tc.init(cfg, nullptr, err);
     }();
 
-    return *tc;
-}
-WARN_POP()
-
-bool TLSContext::handshake(Socket &s, const Sockaddr &peer) const {
-    return layer(s, sni(peer).c_str()) && s.handshake() > 0;
-}
-
-tstring TLSContext::sni(const Sockaddr &sa) {
-    return sa.requestedhost();
+    return tc;
 }
 
 static constexpr ulong HANDSHAKE_TIMEOUT = 30UL * 1000;

@@ -192,6 +192,9 @@ private:
     void unmapSocket(DispatchSocket &ds, socket_t fd);
 
     void cleanup(void);
+#if defined(DSP_DEVPOLL) || defined(DSP_EPOLL) || defined(DSP_KQUEUE)
+    void closefds(void);
+#endif
     bool exec(void);
     void handleEvents(const void *evts, uint cnt);
 #ifdef DSP_POLL
