@@ -22,13 +22,19 @@
 #include <iomanip>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "Config.h"
+#include "Log.h"
 #include "LRUCache.h"
+#include "Prometheus.h"
 #include "ResourcePool.h"
+#include "SMTPClient.h"
 #include "Streams.h"
 #include "Thread.h"
+#include "Timing.h"
 
 // insert and look up through distinct but equal keys so neither a pointer
 // compare nor an address hash can pass
@@ -63,6 +69,37 @@ struct GatedResource {
 };
 
 struct TestResource {};
+
+class StickyClient: public DispatchObj {
+public:
+    StickyClient(Dispatcher &d, AsyncResourcePool<TestResource> &p,
+	TestResource *w): DispatchObj(d), pool(p), waiter(p), want(w) {}
+
+    void next(void) {
+	res = want;
+	waiter.getsticky(DispatchCallback(*this, got), res);
+    }
+
+    static inline atomic done = 0U;
+    static inline atomic misses = 0U;
+
+private:
+    DSP_DECLARE(StickyClient, got) {
+	if (res != want)
+	    ++misses;
+	pool.release(res);
+	if (++count < 2000)
+	    next();
+	else
+	    ++done;
+    }
+
+    uint count = 0;
+    AsyncResourcePool<TestResource> &pool;
+    TestResource *res = nullptr;
+    AsyncResourcePool<TestResource>::Waiter waiter;
+    TestResource *const want;
+};
 
 template<class F>
 static bool spawn(Thread &t, F &f) {
@@ -107,6 +144,291 @@ static int check_hash(const tchar *name, const tchar *key,
     return failures;
 }
 
+#define fail(msg) do { tcout << msg << T("\n"); failures++; } while (0)
+
+static int classtests(int &tests) {
+    int failures = 0;
+
+    {
+	tcout << T("Testing Config parsing and expansion...\n");
+	tistringstream is(T("host = h1\nprog1.key1 = v1\nprog2.key1 = v2\n")
+	    T("*.key2 = ${host}\nnum = 42\nflag = yes\nlist = a\nlist += b\n")
+	    T("multi = x\\\ny\n# key3 = c\nraw = '${host}'\n[sect]\nk = sv\n"));
+	Config cfg;
+	const bool loaded = cfg.read(is, T("prog1"));
+
+	tests++;
+	if (!loaded || cfg.get(T("key1")) != T("v1") ||
+	    cfg.get(T("key2")) != T("h1") || cfg.exists(T("prog2.key1")) ||
+	    cfg.exists(T("key3")) || cfg.get(T("list")) != T("ab") ||
+	    cfg.get(T("multi")) != T("xy") ||
+	    cfg.get(T("raw")) != T("${host}") ||
+	    cfg.get(T("k"), T(""), T("sect")) != T("sv") ||
+	    cfg.get(T("num"), 0) != 42 || !cfg.get(T("flag"), false) ||
+	    cfg.get(T("missing"), T("def")) != T("def"))
+	    fail(T("FAIL: Config read"));
+	cfg.set(T("num"), 7).set(T("half"), 0.5).set(T("on"), false);
+	cfg.erase(T("key1"));
+	tests++;
+	if (cfg.get(T("num"), 0) != 7 || cfg.get(T("half"), 0.0) != 0.5 ||
+	    cfg.get(T("on"), true) || cfg.exists(T("key1")))
+	    fail(T("FAIL: Config set and erase"));
+    }
+    {
+	Config a(nullptr, true), b(nullptr, true);
+
+	a.setv(T("x"), T("1"), T("y"), T("2"));
+	b.set(T("y"), T("2")).set(T("x"), T("0")).set(T("x"), T("1"));
+	tests++;
+	if (!a.checksum() || a.checksum() != b.checksum())
+	    fail(T("FAIL: Config checksum ignores order and overrides"));
+	b.clear();
+	tests++;
+	if (b.checksum())
+	    fail(T("FAIL: Config checksum after clear"));
+    }
+    {
+	tcout << T("Testing Timing buckets and call paths...\n");
+	const unique_ptr<Timing> tmp = make_unique<Timing>(); // 32KB cache
+	Timing &tm = *tmp;
+	TimingEntry entry(T("c"), tm);
+	vector<Timing::Row> rows;
+
+	tm.add(T("a"), 5);
+	tm.add(T("a"), 50);
+	tm.add(T("b"), 2000000);
+	entry.record();
+	tm.start(T("outer"));
+	tm.start(T("inner"));
+	tm.record();
+	tm.record();
+	rows = tm.snapshot(true);
+	tests++;
+	if (rows.size() != 6 || rows[0].key != T("a") || rows[0].cnt != 2 ||
+	    rows[0].tot != 55 || rows[0].cnts[0] != 1 || rows[0].cnts[1] != 1 ||
+	    rows[1].key != T("b") || rows[1].cnts[6] != 1 ||
+	    rows[2].key != T("c") || rows[2].cnt != 1 ||
+	    rows[3].key != T("inner") || rows[4].key != T("outer") ||
+	    rows[5].key != T("outer->inner") || rows[5].cnt != 1)
+	    fail(T("FAIL: Timing snapshot"));
+	tm.erase(T("a"));
+	tests++;
+	if (tm.snapshot().size() != 5)
+	    fail(T("FAIL: Timing erase"));
+	tm.clear();
+	tests++;
+	if (!tm.snapshot().empty())
+	    fail(T("FAIL: Timing clear"));
+    }
+    {
+	tcout << T("Testing Prometheus OpenMetrics output...\n");
+	static constexpr double bounds[] = { 0.1, 1 };
+	static constexpr uint64_t counts[] = { 1, 2, 3 };
+	static constexpr string_view expect =
+	    "# HELP req requests\n"
+	    "# TYPE req counter\n"
+	    "req_total{code=\"2xx\"} 7\n"
+	    "# TYPE temp_celsius gauge\n"
+	    "# UNIT temp_celsius celsius\n"
+	    "temp_celsius 1.5\n"
+	    "# TYPE lat_seconds histogram\n"
+	    "# UNIT lat_seconds seconds\n"
+	    "lat_seconds_bucket{le=\"0.1\"} 1\n"
+	    "lat_seconds_bucket{le=\"1\"} 3\n"
+	    "lat_seconds_bucket{le=\"+Inf\"} 6\n"
+	    "lat_seconds_count 6\n"
+	    "lat_seconds_sum 4.25\n"
+	    "# TYPE hits counter\n"
+	    "hits_total{path=\"/a\"} 5\n"
+	    "# EOF\n";
+	PrometheusWriter w("");
+	PrometheusMetrics hits(PrometheusWriter::Counter);
+
+	w.counter({"req", "requests"}, 7, {{"code", "2xx"}});
+	w.gauge({"req"}, 1);	// dropped: family reused with another type
+	w.gauge({"temp", "", "celsius"}, 1.5);
+	w.histogram({"lat", "", "seconds"}, bounds, counts, 4.25);
+	hits.add("hits", 2, {{"path", "/a"}});
+	hits.series("hits", {{"path", "/a"}}).add(3);
+	hits.report(w);
+	tests++;
+	if (w.finish() != expect)
+	    fail(T("FAIL: Prometheus output"));
+    }
+    {
+	tcout << T("Testing Log levels and formatting...\n");
+	static const tstring_view expect[] = {
+	    T("info plain42t"), T("warn val=\"x y\" k=7 err=bad"),
+	    T("err  streamed3"), T("note pfx with prefix"),
+	    T("info macro1.5"), T("info a b"), T("debg now shown")
+	};
+	tstring dir = T("./.blister.XXXXXX");
+	tifstream is;
+	Log lg(Log::Info);
+	tstring path;
+	vector<tstring> lines;
+
+	if (!tmkdtemp(dir.data())) {
+	    fail(T("FAIL: Log temp directory"));
+	    return failures;
+	}
+	path = dir + T("/test.log");
+	lg.type(Log::NoTime);
+	lg.file(Log::Info, path.c_str());
+	lg.info(T("plain"), 42, true);
+	lg.debug(T("hidden"));
+	lg.warn(T("val="), T("x y"), Log::kv(T("k"), 7),
+	    Log::error(T("bad")));
+	lg << Log::Err << T("streamed") << 3 << endlog;
+	lg << Log::Info << T("discarded") << Log::None << endlog;
+	lg.prefix(T("pfx"));
+	lg.note(T("with prefix"));
+	lg.prefix(nullptr);
+	logd(lg, T("macro hidden"));
+	logi(lg, T("macro"), 1.5);
+	lg.separate();
+	lg.info(T("a"), T("b"));
+	lg.separate(false);
+	lg.level(Log::Debug);
+	lg.debug(T("now shown"));
+	lg.type(Log::KeyVal);
+	lg.info(T("kv type"));
+	(void)lg.close();
+	is.open(path.c_str());
+	for (tstring line; getline(is, line); )
+	    lines.push_back(line);
+	is.close();
+	(void)tunlink(path.c_str());
+	(void)trmdir(dir.c_str());
+	tests++;
+	if (lines.size() != std::size(expect) + 1 ||
+	    !ranges::equal(span(lines).first(std::size(expect)), expect) ||
+	    !lines.back().ends_with(T(" ll=information txt=\"kv type\"")))
+	    fail(T("FAIL: Log output"));
+	tests++;
+	if (Log::str2enum(T("warn")) != Log::Warn ||
+	    Log::str2enum(T("debug")) != Log::Debug)
+	    fail(T("FAIL: Log level names"));
+    }
+    return failures;
+}
+
+static int addrtests(int &tests) {
+    int failures = 0;
+
+    {
+	tcout << T("Testing CIDR ranges...\n");
+	static const pair<const tchar *, bool> probes[] = {
+	    { T("10.255.255.255"), true }, { T("11.0.0.0"), false },
+	    { T("9.255.255.255"), false }, { T("192.168.1.15"), true },
+	    { T("192.168.1.21"), false }, { T("127.0.0.1"), true },
+	    { T("127.0.0.2"), false }, { T("1.2.3.4"), false },
+	    { T("300.1.1.1"), false }, { T("x"), false }
+	};
+	const CIDR cidr(T("10.0.0.0/8, 192.168.1.10-192.168.1.20;127.0.0.1 ")
+	    T("bogus 1.2.3.4/33 300.1.1.1"));
+	CIDR merged(T("1.0.0.0-1.0.0.10 1.0.0.11-1.0.0.20 1.0.0.5/32"));
+
+	tests++;
+	if (!ranges::all_of(probes, [&cidr](const auto &p) {
+	    return cidr.find(p.first) == p.second;
+	}) || !cidr.find(0x0A000001U))
+	    fail(T("FAIL: CIDR find"));
+	tests++;
+	if (CIDR().add(T("junk")) || CIDR().find(T("1.1.1.1")) ||
+	    !merged.find(T("1.0.0.11")) || merged.find(T("1.0.0.21")) ||
+	    !merged.set(T("2.2.2.2")) || merged.find(T("1.0.0.1")) ||
+	    !merged.find(T("2.2.2.2")))
+	    fail(T("FAIL: CIDR merge and set"));
+    }
+    {
+	tcout << T("Testing RFC821Addr parsing...\n");
+	struct Case {
+	    const tchar *in;
+	    tstring_view addr, local, domain, err;
+	};
+	static const Case cases[] = {
+	    { T("<user@example.com>"), T("user@example.com"), T("user"),
+		T("example.com"), T("") },
+	    { T("<@a.com,@b.com:u@c.com>"), T("u@c.com"), T("u"), T("c.com"),
+		T("") },
+	    { T("\"a b\"@x.org"), T("\"a b\"@x.org"), T("a b"), T("x.org"),
+		T("") },
+	    { T("<u@[1.2.3.4]>"), T("u@[1.2.3.4]"), T("u"), T("[1.2.3.4]"),
+		T("") },
+	    { T("u.@x.com"), T("\"u.\"@x.com"), T("u."), T("x.com"), T("") },
+	    { T("postmaster"), T("postmaster"), T("postmaster"), T(""), T("") },
+	    { T("<>"), T(""), T(""), T(""), T("User address required") },
+	    { T("<u@>"), T(""), T(""), T(""), T("Invalid domain") },
+	    { T("u@x..com"), T(""), T(""), T(""), T("Invalid domain") },
+	    { T("u@-x.com"), T(""), T(""), T(""), T("Invalid domain") },
+	    { T("u@a.x-.com"), T(""), T(""), T(""), T("Invalid domain") },
+	    { T("u@a-b.com"), T("u@a-b.com"), T("u"), T("a-b.com"), T("") },
+	    { T("<u@x.com"), T(""), T(""), T(""), T("Unbalanced '<'") },
+	    { T("u\xC3\xA9@x.com"), T(""), T(""), T(""),
+		T("Non-ASCII character") }
+	};
+	const tchar *cmd = T("<a@b.com> SIZE=100");
+	tstring err;
+	const RFC821Addr param(cmd, err);
+	RFC821Addr edit(T("a@b.com"));
+	const RFC821Addr utf8(T("u\xC3\xA9@x.com"), true);
+
+	for (const Case &c : cases) {
+	    const RFC821Addr a(c.in);
+
+	    tests++;
+	    if (a.address() != c.addr || a.local() != c.local ||
+		a.domain() != c.domain || a.error() != c.err)
+		fail(T("FAIL: RFC821Addr ") << c.in << T(": ") << a.address() <<
+		    T(" ") << a.error());
+	}
+	edit.setDomain(T("c.org"));
+	edit.setLocal(T("z"));
+	tests++;
+	if (tstring_view(cmd) != T(" SIZE=100") || !err.empty() ||
+	    param.address() != T("a@b.com") || edit.address() != T("z@c.org") ||
+	    !utf8.error().empty() || !utf8.smtputf8())
+	    fail(T("FAIL: RFC821Addr params, setters and SMTPUTF8"));
+    }
+    {
+	tcout << T("Testing RFC822Addr parsing...\n");
+	const RFC822Addr list(T("\"Doe, John\" <jd@x.com>, a@b.com"));
+	const RFC822Addr comment(T("a@b.com (Comment Name)"));
+	const RFC822Addr group(T("Group: a@b.com, c@d.com;"));
+	const RFC822Addr route(T("<@r.com:u@x.com>"));
+	const RFC822Addr empty(T(""));
+	const RFC822Addr unclosed(T("a@b.com, <c@d.com"));
+	const RFC822Addr local(T("postmaster, <>"));
+	const RFC822Addr masked(T("u\xC3\xA9@x.com"));
+	const RFC822Addr utf8(T("u\xC3\xA9@x.com"), true);
+
+	tests++;
+	if (list.size() != 2 || list.address() != T("<jd@x.com>") ||
+	    list.address(0, true) != T("\"Doe, John\" <jd@x.com>") ||
+	    list.phrase() != T("Doe, John") || list.local(1) != T("a") ||
+	    list.domain(1) != T("b.com") || !list.address(5).empty())
+	    fail(T("FAIL: RFC822Addr list"));
+	tests++;
+	if (comment.size() != 1 || comment.phrase() != T("Comment Name") ||
+	    group.size() != 2 || group.address(1, false, false) != T("c@d.com") ||
+	    route.route() != T("@r.com") ||
+	    route.address(0, false, false) != T("@r.com:u@x.com") ||
+	    empty.size())
+	    fail(T("FAIL: RFC822Addr comment, group and route"));
+	tests++;
+	if (!masked.masked() || masked.local() != T("u==") || utf8.masked() ||
+	    utf8.address() != T("<u\xC3\xA9@x.com>"))
+	    fail(T("FAIL: RFC822Addr UTF-8 masking"));
+	tests++;
+	if (unclosed.size() != 1 || unclosed.address() != T("<a@b.com>") ||
+	    local.size() != 2 || local.address() != T("<postmaster>") ||
+	    local.address(1) != T("<>"))
+	    fail(T("FAIL: RFC822Addr unclosed and domainless"));
+    }
+    return failures;
+}
+
 int tmain(int argc, const tchar * const argv[]) {
     if (argc >= 2) {
 	tstring arg = argv[1];
@@ -135,7 +457,6 @@ int tmain(int argc, const tchar * const argv[]) {
     int failures = 0;
     int tests = 0;
 
-#define fail(msg) do { tcout << msg << T("\n"); failures++; } while (0)
 
     tcout << T("Testing hash and string functors...\n");
     failures += check_hash<strhash, streq>(T("strhash"), T("key"), T("key"),
@@ -551,6 +872,90 @@ WARN_POP()
 	    fail(T("FAIL: ResourcePool acquisition during shrink"));
     }
     {
+	tcout << T("Testing resource pool sticky handoff...\n");
+	ResourcePool<TestResource> pool(2);
+	TestResource *res[2] = { pool.get(), pool.get() };
+	atomic idx = 0U, misses = 0U;
+	auto stick = [&pool, &idx, &misses, &res] {
+	    const TestResource *want = res[idx++ % 2];
+
+	    for (uint i = 0; i < 2000; ++i) {
+		const TestResource *p = pool.getsticky(want);
+
+		if (p != want)
+		    ++misses;
+		pool.release(p);
+	    }
+	};
+	Thread threads[8];
+
+	for (Thread &t : threads)
+	    (void)spawn(t, stick);
+	pool.release(res[0]);
+	pool.release(res[1]);
+	for (Thread &t : threads)
+	    (void)t.wait();
+	tests++;
+	if (misses.load() || pool.size() != 2)
+	    fail(T("FAIL: ResourcePool sticky handoff"));
+    }
+    {
+	ResourcePool<TestResource> pool(2);
+	const TestResource *first = pool.get(), *second = pool.get();
+	const TestResource *acquired = nullptr;
+	auto stick = [&pool, &acquired, second] {
+	    acquired = pool.getsticky(second);
+	};
+	auto limit = [&pool] { pool.limit(1); };
+	Thread sticker, limiter;
+
+	(void)spawn(sticker, stick);
+	this_thread::sleep_for(chrono::milliseconds(20));
+	(void)spawn(limiter, limit);
+	this_thread::sleep_for(chrono::milliseconds(20));
+	pool.release(second);
+	(void)limiter.wait();
+	pool.release(first);
+	(void)sticker.wait();
+	tests++;
+	if (acquired != first || pool.size() != 1)
+	    fail(T("FAIL: ResourcePool sticky wait on reaped resource"));
+	pool.release(acquired);
+    }
+    {
+	tcout << T("Testing async resource pool sticky handoff...\n");
+	Config cfg;
+	Dispatcher dspr(cfg);
+	AsyncResourcePool<TestResource> pool(dspr, 2);
+	TestResource *res[2] = { pool.allocate(), pool.allocate() };
+	vector<unique_ptr<StickyClient>> clients;
+	const auto deadline = chrono::steady_clock::now() +
+	    chrono::seconds(30);
+	bool ok;
+
+	if (!dspr.start(4)) {
+	    tcout << T("ERROR: dispatcher start failed\n");
+	    return 1;
+	}
+	clients.reserve(8);
+	for (uint i = 0; i < 8; ++i)
+	    clients.push_back(make_unique<StickyClient>(dspr, pool,
+		res[i % 2]));
+	for (auto &c : clients)
+	    c->next();
+	pool.release(res[0]);
+	pool.release(res[1]);
+	while (StickyClient::done.load() < clients.size() &&
+	    chrono::steady_clock::now() < deadline)
+	    this_thread::sleep_for(chrono::milliseconds(1));
+	ok = StickyClient::done.load() == clients.size() &&
+	    !StickyClient::misses.load() && pool.size() == 2;
+	dspr.stop();
+	tests++;
+	if (!ok)
+	    fail(T("FAIL: AsyncResourcePool sticky handoff"));
+    }
+    {
 	tcout << T("Testing empty string views...\n");
 	const tstring_view empty;
 
@@ -674,11 +1079,13 @@ WARN_POP()
 	if (distinct < 48)
 	    fail(T("FAIL: ptrhash low bits cover ") << distinct << T("/64"));
     }
+    failures += classtests(tests);
+    failures += addrtests(tests);
     tcout << T("Test Results: ") << (tests - failures) << T("/") << tests <<
 	T(" tests passed\n");
     if (failures > 0)
 	tcout << T("Failed tests: ") << failures << T("\n");
     else
-	tcout << T("All hash and string functor tests passed\n");
+	tcout << T("All stdapi tests passed\n");
     return failures;
 }

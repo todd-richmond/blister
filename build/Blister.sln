@@ -27,7 +27,7 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "HTTPd", "..\test\HTTPd.vcxp
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Daemonize", "..\test\Daemonize.vcxproj", "{28BCEA7C-16D2-4236-D796-266095F1BF82}"
 EndProject
-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "HashTest", "..\test\HashTest.vcxproj", "{4570E48A-9425-4F01-AD8C-1E85EB41B8C3}"
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StdapiTest", "..\test\StdapiTest.vcxproj", "{4570E48A-9425-4F01-AD8C-1E85EB41B8C3}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "DNSTest", "..\test\DNSTest.vcxproj", "{B7FE26AA-7CEA-4F9F-A9CF-B17437089D37}"
 EndProject

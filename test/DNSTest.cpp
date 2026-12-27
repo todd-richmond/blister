@@ -583,6 +583,9 @@ static string a_ip(const ResolverResponse &r) {
 }
 
 static void test_domains(void) {
+    const string ace(Resolver::domain_to_ace("b\xc3\xbc" "cher.example"));
+    string longidn;
+
     expect(Resolver::domain_to_ace("EXAMPLE.Com") == "example.com");
     expect(Resolver::domain_to_ace("a.b.") == "a.b.");
     expect(Resolver::domain_to_ace("_dmarc.a.b") == "_dmarc.a.b");
@@ -592,14 +595,11 @@ static void test_domains(void) {
     expect(!Resolver::domain_to_ace(string(63, 'a') + ".com").empty());
     expect(Resolver::domain_to_ace(string(250, 'a') + ".b").empty());
     expect(Resolver::normalize_domain("A.B") == "a.b");
-#if defined(HAVE_IDN2) || defined(_WIN32)
-    expect(Resolver::domain_to_ace("b\xc3\xbc" "cher.example") ==
-	"xn--bcher-kva.example");
+    if (ace.empty())		// built without IDN; DNSTestIDN catches breakage
+	return;
+    expect(ace == "xn--bcher-kva.example");
     expect(Resolver::normalize_domain("XN--BCHER-KVA.example") ==
 	"b\xc3\xbc" "cher.example");
-
-    string longidn;
-
     for (uint u = 0; u < 5; ++u) {	// 304 UTF-8 bytes, ~150 as ACE
 	for (uint v = 0; v < 20; ++v)
 	    longidn += "\xe6\x97\xa5";
@@ -607,9 +607,6 @@ static void test_domains(void) {
     }
     longidn += "jp";
     expect(Resolver::domain_to_ace(longidn).starts_with("xn--"));
-#else
-    expect(Resolver::domain_to_ace("b\xc3\xbc" "cher.example").empty());
-#endif
 }
 
 static void test_packets(void) {
@@ -1312,12 +1309,10 @@ int tmain(int argc, const tchar * const argv[]) {
 	tcerr << T("dnstest: invalid -n, -edns, -e or -p") << endl;
 	return 1;
     }
-#if !defined(HAVE_IDN2) && !defined(_WIN32)
-    if (idn) {
+    if (idn && Resolver::domain_to_ace("\xc3\xbc.example").empty()) {
 	tcerr << T("dnstest: -idn requires idn2") << endl;
 	return 1;
     }
-#endif
     if (!server && !host) {
 	tcerr << T("dnstest: -c requires -h") << endl;
 	return 1;

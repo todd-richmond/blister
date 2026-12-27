@@ -21,6 +21,11 @@
 #include <random>
 #include <sstream>
 #include <sys/stat.h>
+// Xcode can't probe for libidn2; autolink needs -fms-extensions on Darwin
+#if defined(BLISTER_IDN2_AUTO) && __has_include(<idn2.h>)
+#define HAVE_IDN2
+#pragma comment(lib, "idn2")
+#endif
 #ifdef HAVE_IDN2
 #include <idn2.h>
 #endif

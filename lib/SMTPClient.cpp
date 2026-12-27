@@ -2994,6 +2994,13 @@ bool RFC821Addr::parsedomain(size_t &pos) {
 	    domain_buf.pop_back();
 	if (domain_buf.empty())
 	    return fail(T("Invalid domain"));
+	if (domain_buf[0] == '[')
+	    return true;
+	for (const auto label : views::split(domain_buf, T('.'))) {
+	    if (!label.empty() && (label.front() == '-' ||
+		label.back() == '-'))
+		return fail(T("Invalid domain"));	// RFC 5321 ldh-str
+	}
 	return true;
     };
 
@@ -3148,7 +3155,7 @@ uint RFC822Addr::parse(const tchar *addrs, bool smtputf8) {
 	    tok = parse_domain(s, d, n, smtputf8);
 	    append(n, nullptr, phrase, d);
 	    continue;
-	case '<':
+	case '<':			// unclosed '<' drops the entry
 	    hi = false;			// ignore display name
 	    tok = parse_phrase(s, m, T("@>"), smtputf8, hi);
 	    if (tok == '@') {
@@ -3157,28 +3164,32 @@ uint RFC822Addr::parse(const tchar *addrs, bool smtputf8) {
 		    *--s = '@';
 		    tok = parse_route(s, r, smtputf8);
 		    if (tok != ':') {
-			append(phrase, r, T(""), T(""));
 			while (tok && tok != '>')
 			    tok = (int)(uchar)*s++;
+			if (tok)
+			    append(phrase, r, T(""), T(""));
 			continue;
 		    }
 		    hi = false;
 		    tok = parse_phrase(s, m, T("@>"), smtputf8, hi);
 		    if (tok != '@') {
 			utf8 |= hi;
-			append(phrase, r, m, T(""));
+			if (tok)
+			    append(phrase, r, m, T(""));
 			continue;
 		    }
 		}
 		utf8 |= hi;
 		tok = parse_domain(s, d, n, smtputf8);
-		append(phrase, r, m, d);
 		while (tok && tok != '>')
 		    tok = (int)(uchar)*s++;
+		if (tok)
+		    append(phrase, r, m, d);
 		continue;		// effectively inserts a comma
 	    }
 	    utf8 |= hi;
-	    append(phrase, nullptr, m, T(""));
+	    if (tok)
+		append(phrase, nullptr, m, T(""));
 	}
     }
     mask = utf8 && !smtputf8;

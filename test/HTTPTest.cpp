@@ -271,12 +271,8 @@ public:
 	{
 	    const Locker lkr(mtx);
 
-	    for (const Socket *s : open)	// idle keepalive reads
-#ifdef _WIN32
-		::shutdown(s->fd(), SD_BOTH);
-#else
-		::shutdown(s->fd(), SHUT_RDWR);
-#endif
+	    for (Socket *s : open)	// idle keepalive reads
+		s->shutdown();
 	}
 	for (auto &t : conns)
 	    t.join();
@@ -296,19 +292,14 @@ private:
 
 	return pos == low.npos ? 0 : (size_t)atoll(low.c_str() + pos + 17);
     }
-    static void pump(const Socket &from, const Socket &to) {
+    static void pump(const Socket &from, Socket &to) {
 	char buf[4096];
 	int n;
 
 	while ((n = from.read(buf, sizeof (buf))) > 0 && sendall(to, buf,
 	    (size_t)n))
 	    continue;
-	// both directions share each Socket: avoid its unsynchronized error
-#ifdef _WIN32
-	::shutdown(to.fd(), SD_SEND);
-#else
-	::shutdown(to.fd(), SHUT_WR);
-#endif
+	to.shutdown(false, true);
     }
     static bool readhead(const Socket &s, string &buf, string &head) {
 	size_t pos;
@@ -362,22 +353,19 @@ private:
 		return;
 	    c.rtimeout(5000);
 	    conns.emplace_back([this, s = std::move(c)] mutable {
-		{
-		    const Locker lkr(mtx);
+		Locker lkr(mtx);
 
-		    if (done)
-			return;
-		    open.push_back(&s);
-		}
+		if (done)
+		    return;
+		open.push_back(&s);
+		lkr.unlock();
 		serve(s);
-
-		const Locker lkr(mtx);
-
+		lkr.lock();
 		erase(open, &s);
 	    });
 	}
     }
-    void serve(const Socket &c) {
+    void serve(Socket &c) {
 	static constexpr string_view deny = "HTTP/1.1 407 Proxy Authentication "
 	    "Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 	static constexpr string_view ok =
@@ -1110,9 +1098,8 @@ static int unit(HTTPTest &ht, Config &cfg) {
     };
 
     fetch("http", "local.test", "local.test");
-#if defined(HAVE_IDN2) || defined(_WIN32)
-    fetch("http", "b\xc3\xbc" "cher.example", "xn--bcher-kva.example");
-#endif
+    if (!Resolver::domain_to_ace("\xc3\xbc.example").empty())
+	fetch("http", "b\xc3\xbc" "cher.example", "xn--bcher-kva.example");
     for (uint u = 0; u < 64; ++u)		// A-label over 63 octets
 	longidn += "\xc3\xbc";
     fetch("http", longidn, "", EINVAL);

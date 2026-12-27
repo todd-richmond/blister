@@ -9,21 +9,20 @@ STATIC_LINK = $(AM_LDFLAGS) -static
 
 bin_PROGRAMS = cfg daemonize dlog httpload smtpload smtpsink
 noinst_PROGRAMS = dtiming echotest httptest uhttpd
-check_PROGRAMS = dnstest hashtest
+check_PROGRAMS = dnstest stdapitest
 noinst_HEADERS = Load.h TestUtil.h
 sysconf_DATA = http.wld smtp.wld
 EXTRA_DIST = httpd.cfg
-TESTS = hashtest
+TESTS = stdapitest
 
 cfg_SOURCES = Cfg.cpp
 daemonize_SOURCES = Daemonize.cpp
 dlog_SOURCES = DLog.cpp
 dnstest_SOURCES = DNSTest.cpp
-dnstest_CPPFLAGS = $(AM_CPPFLAGS) $(IDN2_CPPFLAGS)
 dtiming_SOURCES = DTiming.cpp
 echotest_SOURCES = EchoTest.cpp
 echotest_LDADD = $(TLS_LDADD)
-hashtest_SOURCES = HashTest.cpp
+stdapitest_SOURCES = StdapiTest.cpp
 httpload_SOURCES = HTTPLoad.cpp
 httpload_LDADD = $(TLS_LDADD)
 httpload_LDFLAGS = $(STATIC_LINK)

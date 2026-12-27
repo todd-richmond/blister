@@ -6,11 +6,11 @@ Sample, unit and load-test programs for `lib/`.
 
 - A non-zero exit fails a test. Network programs also exit non-zero when they can't run: a failed start, listen, connect or TLS setup, or any failed operation.
 - Network programs link `libblistertls`; their TLS options fail when it was built without TLS.
-- `HashTestBuild`, `HashFunctors` — `hashtest` build and run.
-- `DNSTest` — `dnstest -u`; `DNSTestUDP`, `DNSTestTCP`, `DNSTestEDNS` — 50000-100000 loops; `DNSTestIDN` when idn2 is available.
-- `EchoTest`, `HTTPTest` — 1000000 loops; `EchoTestTLS`, `HTTPTestTLS` — 500000 `-ssl` loops when built with TLS.
-- `HTTPTestResolver` — `httptest -u`.
-- `SMTPSink`, `SMTPSinkSync` — `smtpsink -u` and `-b -u`.
+- `DNSTestUnit` — `dnstest -u`; `DNSTestUDP`, `DNSTestTCP`, `DNSTestEDNS` — 50000 loops; `DNSTestIDN` when idn2 is available.
+- `EchoTest` — 500000 loops; `HTTPTest`, `HTTPTestFast` (`-f`) — 200000 loops; `EchoTestTLS`, `HTTPTestTLS`, `HTTPTestTLSFast` — 100000 `-ssl` loops when built with TLS.
+- `HTTPTestUnit` — `httptest -u`.
+- `SMTPSinkUnit`, `SMTPSinkUnitBlocking` — `smtpsink -u` and `-b -u`.
+- `StdapiTestBuild`, `StdapiTest` — `stdapitest` build and run.
 
 ## Programs
 
@@ -29,8 +29,6 @@ Sample, unit and load-test programs for `lib/`.
 - `dtiming` — `Timing`: pretty-prints timing data; `-c 0` prints CSV.
 - `echotest` — `Dispatcher`: canonical reactor client and server
   - `-s`/`-c` server or client only, `-h host[:port]`, `-l` loops, `-ssl` TLS.
-- `hashtest` — `stdapi.h` hash and string functors
-  - `-b|-r [file]` prints the bernstein or rapid hash of a file or stdin.
 - `httpload` — `HTTPClient`: scriptable multithreaded HTTP load generator; accepts `https://` URLs.
 - `httptest` — `HTTPServer` with `AsyncHTTPClient` or `HTTPClient` (`-b`)
   - POST echo stress test with the `echotest` CLI; `-ssl` uses HTTPS.
@@ -44,6 +42,8 @@ Sample, unit and load-test programs for `lib/`.
   - Offers PIPELINING, CHUNKING, AUTH, XCLIENT and, when built with TLS, STARTTLS with a self-signed cert.
   - `-p port`, `-t threads`, `-s` stat interval in seconds, `-d` no CHUNKING, `-v` adds the message length and hash to final replies.
   - `-u` unit tests `AsyncSMTPTLSClient` (`-b`: `SMTPTLSClient`): `Resolver` connect and MX failover, async EHLO/HELO/LHLO, AUTH, XCLIENT, VRFY, RSET and QUIT, pipelined and per-reply transactions with DATA/BDAT, LMTP, STARTTLS and implicit TLS.
+- `stdapitest` — `stdapi.h` hash and string functors, `CIDR`, `Config`, `Log`, `LRUCache`, `Prometheus`, `ResourcePool`, `RFC821Addr`, `RFC822Addr`, `Timing`
+  - `-b|-r [file]` prints the bernstein or rapid hash of a file or stdin.
 - `uhttpd` — `HTTPServer`: minimal static-file server for `htdocs/`
   - `./uhttpd [-p port] [-s]` runs in the console (default port 8080; `-p` overrides `httpd.http.host`).
   - `-s` serves HTTPS with a self-signed cert, or set `httpd.http.tls.*` keys.
