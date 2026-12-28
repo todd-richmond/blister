@@ -505,6 +505,8 @@ private:
     void connected(void);
     void finish(bool ok);
     void greet(void);
+    bool greeting(tstring_view c, const tchar *domain, Phase p,
+	DispatchCallback cb);
     void next(bool ok);
     void nextaddr(void);
     void nexthost(void);

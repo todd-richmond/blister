@@ -882,6 +882,9 @@ extern BLISTER int lockfile(int fd, short type, short whence, ulong start, ulong
 WARN_PUSH_DISABLE(-Wshadow)
 extern BLISTER int pidstat(pid_t pid, struct pidstat *psbuf);
 WARN_POP()
+#ifdef __linux__
+extern DLL_LOCAL int pidmem(pid_t pid, struct pidstat *psbuf); // no pss
+#endif
 EXTERNC_
 
 #ifdef _WIN32
@@ -1091,6 +1094,15 @@ __forceinline T atoin(const tchar *str, size_t len) {
 	atoun<T>(str, len);
 }
 
+// false unless all of s is a number
+template<typename T>
+inline bool parsenum(string_view s, T &n, int base = 10) {
+    const char *end = s.data() + s.size();
+    const auto [p, ec] = from_chars(s.data(), end, n, base);
+
+    return ec == errc() && p == end;
+}
+
 inline constexpr char digit_pairs[] =
 	"00010203040506070809"
 	"10111213141516171819"
@@ -1243,6 +1255,15 @@ constexpr auto strview(const T &s) {
     } else {
 	return tstring_view(s);
     }
+}
+
+// blanks and tabs only, as in HTTP and config lists
+template<typename C>
+constexpr basic_string_view<C> trim(basic_string_view<C> v) {
+    constexpr C ws[] = { ' ', '\t', 0 };
+
+    v.remove_prefix(min(v.find_first_not_of(ws), v.size()));
+    return v.substr(0, v.find_last_not_of(ws) + 1);
 }
 
 template<typename C>
@@ -1899,7 +1920,9 @@ public:
     ObjectList() = default;
 
     __forceinline bool operator !(void) const { return front == nullptr; }
-    __forceinline explicit operator bool(void) const { return front != nullptr; }
+    __forceinline explicit operator bool(void) const {
+	return front != nullptr;
+    }
     __forceinline const_iterator begin(void) const {
 	return const_iterator(front);
     }

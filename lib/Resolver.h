@@ -147,7 +147,8 @@ private:
 
 /*
  * Asynchronous caching resolver. Config section dns.resolver.<name>:
- * resolvconf (file, Unix default /etc/resolv.conf, Windows adapters),
+ * resolvconf (file, Unix default /etc/resolv.conf, Windows adapters, then
+ * LOCALDOMAIN and RES_OPTIONS),
  * nameservers (comma list, default resolvconf), search, ndots, hosts (file),
  * reload (seconds between file checks, 0 off), addrconfig, balance,
  * randomcase (0x20 UDP names), retransmit, timeout (seconds), edns, ednssize,
@@ -272,7 +273,6 @@ private:
     size_t idx = 0;
     size_t invalid = 0;			// names too long to query
     array<Leg, 2> legs;
-    DNSMode mode = DNSMode::UDP;
     vector<string> names;
     ushort port = 0;
     Resolver &resolver;

@@ -183,13 +183,11 @@ public:
     const tstring &requestedhost(void) const { return requested; }
     void requestedhost(tstring_view host) { requested = tstring(host); }
     bool service(const tchar *service, Proto proto = TCP);
-    bool set(const addrinfo *ai);
-    bool set(const addrinfo *ai, tstring_view reqhost);
+    bool set(const addrinfo *ai, tstring_view reqhost = {});
     bool set(const tchar *host, Proto proto = TCP);
     bool set(const tchar *host, ushort port, Proto proto = TCP);
     bool set(const tchar *host, const tchar *service, Proto proto = TCP);
-    bool set(const hostent *h);
-    bool set(const hostent *h, tstring_view reqhost);
+    bool set(const hostent *h, tstring_view reqhost = {});
     bool set(const sockaddr &sa);
     // Linux abstract names are the bytes up to the address length
     ushort size(void) const {
@@ -230,12 +228,12 @@ public:
     }
 
 private:
-    typedef union {
+    union sockaddr_any {
 	sockaddr sa;
 	sockaddr_in sa4;
 	sockaddr_in6 sa6;
 	sockaddr_un sau;
-    } sockaddr_any;
+    };
 
 #ifdef _WIN32
     class BLISTER SockInit: nocopy {
@@ -450,7 +448,7 @@ public:
     bool rlowater(int size) {
 	return setsockopt(SOL_SOCKET, SO_RCVLOWAT, size);
     }
-    int wlowater( void) const { return getsockopt(SOL_SOCKET, SO_SNDLOWAT); }
+    int wlowater(void) const { return getsockopt(SOL_SOCKET, SO_SNDLOWAT); }
     bool wlowater(int size) {
 	return setsockopt(SOL_SOCKET, SO_SNDLOWAT, size);
     }
@@ -651,6 +649,8 @@ private:
 	return (uint)(ranges::find(p, p + sz, fd) - p);
     }
 #else
+    friend class Socket;
+
     using fdptr = unique_ptr<pollfd[]>;
 
     static fdptr alloc(uint n) {
@@ -661,6 +661,10 @@ private:
 
 	return (uint)(ranges::find(p, p + sz, fd, &pollfd::fd) - p);
     }
+    // EINTR retries keep the original deadline
+    static int pollfds(pollfd *p, nfds_t n, uint msec);
+    static bool pollsets(const SocketSet &ps, SocketSet *iset,
+	SocketSet *oset, SocketSet &eset, uint msec);
 #endif
 
     fdptr fds;

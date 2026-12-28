@@ -331,11 +331,6 @@ bool Config::parse(tistream &is, tstring_view dir, bool unscoped, uint depth) {
 }
 
 bool Config::load(tistream &is, const tchar *str, bool app, ulong sz,
-    tstring_view dir) {
-    return load(is, str, app, sz, dir, false);
-}
-
-bool Config::load(tistream &is, const tchar *str, bool app, ulong sz,
     tstring_view dir, bool unscoped) {
     if (!is)
 	return false;
@@ -420,17 +415,10 @@ Config &Config::set(const tchar *key, size_t klen, const tchar *val, size_t
 }
 
 void Config::trim(tstring_view &s) {
-    const tchar *start, *end;
-
-    if (UNLIKELY(s.empty()))
-	return;
-    start = s.data();
-    end = start + s.size();
-    while (end > start && istspace(end[-1]))
-	--end;
-    while (start < end && istspace(*start))
-	++start;
-    s = tstring_view(start, (size_t)(end - start));
+    while (!s.empty() && istspace(s.back()))
+	s.remove_suffix(1);
+    while (!s.empty() && istspace(s.front()))
+	s.remove_prefix(1);
 }
 
 bool Config::write(tostream &os, bool inistyle) const {

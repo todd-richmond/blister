@@ -260,20 +260,18 @@ public:
 	return true;
     }
     void stop(void) {
+	Locker lkr(mtx, false);
+	Socket wake;
+
 	if (!acceptor.joinable())
 	    return;
 	done = true;
-
-	Socket wake;
-
 	(void)wake.connect(bound);
 	acceptor.join();
-	{
-	    const Locker lkr(mtx);
-
-	    for (Socket *s : open)	// idle keepalive reads
-		s->shutdown();
-	}
+	lkr.lock();
+	for (Socket *s : open)	// idle keepalive reads
+	    s->shutdown();
+	lkr.unlock();
 	for (auto &t : conns)
 	    t.join();
     }
@@ -995,10 +993,12 @@ static void promtest(void) {
 	PrometheusMetrics::DurationBounds, "seconds");
     PrometheusMetrics sums(PrometheusWriter::Summary, {}, "seconds");
     PrometheusMetrics::Series &h = tdstats.series("httptest_duration", path);
-    PrometheusWriter w(nullptr);
+    PrometheusWriter w(nullptr), u("x; escaping=underscores");
 
     cntrs.add("hits", 3);
     cntrs.series("hits").add(2U);
+    cntrs.add("bytes", 1);
+    cntrs.add("bytes", 0.5);
     gauges.set("temp", 21.5);
     gauges.add("temp", 0.25);
     gdists.add("inflight", 0.5);
@@ -1014,6 +1014,9 @@ static void promtest(void) {
     h.record(mticks() - 1500);
     w.counter({"clash"}, 1);
     w.gauge({"clash"}, 2.0);
+    w.stateset({"mode"}, {{"on", true}, {"off", false}}, path);
+    w.process();
+    u.gauge({"1a-b"}, 1);
     cntrs.report(w);
     gauges.report(w);
     gdists.report(w);
@@ -1023,6 +1026,13 @@ static void promtest(void) {
     const string &s = w.finish();
 
     check(&h == &tdstats.series("httptest_duration", path));
+    check(u.finish().contains("\n_a_b 1\n"));
+    check(s.contains("bytes_total 1.5\n") &&
+	s.contains("mode{path=\"/a\",mode=\"on\"} 1\n") &&
+	s.contains("process_cpu_seconds_total ") &&
+	s.contains("# TYPE process_resident_memory_bytes gauge\n") &&
+	s.contains("process_start_time_seconds ") &&
+	s.contains("process_open_fds ") && s.contains("process_max_fds "));
     check(s.contains("hits_total 5\n") && s.contains("temp 21.75\n") &&
 	s.contains("clash_total 1\n") && !s.contains("clash 2"));
     check(s.contains("inflight_seconds_bucket{le=\"10\"} 1\n") &&

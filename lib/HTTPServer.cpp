@@ -17,9 +17,9 @@
 
 #include "stdapi.h"
 #include <algorithm>
+#include <chrono>
 #include <ctime>
 #include <format>
-#include <time.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #ifndef _WIN32
@@ -61,7 +61,7 @@ string_view HTTPServerSocket::statusmsg(uint sts) {
     case 303: return "See Other";
     case 304: return "Not Modified";
     case 305: return "Use Proxy";
-    case 306: return "Reserved";
+    case 306: return "Unused";
     case 307: return "Temporary Redirect";
     case 308: return "Permanent Redirect";
     case 400: return "Bad Request";
@@ -77,11 +77,15 @@ string_view HTTPServerSocket::statusmsg(uint sts) {
     case 410: return "Gone";
     case 411: return "Length Required";
     case 412: return "Precondition Failed";
-    case 413: return "Request Entity Too Large";
-    case 414: return "Request-URI Too Long";
+    case 413: return "Content Too Large";
+    case 414: return "URI Too Long";
     case 415: return "Unsupported Media Type";
-    case 416: return "Requested Range Not Satisfiable";
+    case 416: return "Range Not Satisfiable";
     case 417: return "Expectation Failed";
+    case 421: return "Misdirected Request";
+    case 422: return "Unprocessable Content";
+    case 426: return "Upgrade Required";
+    case 429: return "Too Many Requests";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     case 501: return "Not Implemented";
@@ -97,27 +101,30 @@ string_view HTTPServerSocket::statusmsg(uint sts) {
 const char *HTTPServerSocket::httpdate(time_t t, char (&buf)[30]) {
     static constexpr char days[] = "SunMonTueWedThuFriSat";
     static constexpr char mons[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-    struct tm tm = {};
-    auto two = [&buf](int pos, int n) {
+    const chrono::sys_seconds tp{chrono::seconds(t)};
+    const auto day = chrono::floor<chrono::days>(tp);
+    const chrono::year_month_day ymd(day);
+    const chrono::hh_mm_ss hms(tp - day);
+    const int year = (int)ymd.year();
+    auto two = [&buf](int pos, long n) {
 	buf[pos] = (char)('0' + n / 10);
 	buf[pos + 1] = (char)('0' + n % 10);
     };
 
-    gmtime_r(&t, &tm);
-    memcpy(buf, days + 3 * (size_t)tm.tm_wday, 3);
+    memcpy(buf, days + 3 * (size_t)chrono::weekday(day).c_encoding(), 3);
     memcpy(buf + 3, ", ", 2);
-    two(5, tm.tm_mday);
+    two(5, (long)(uint)ymd.day());
     buf[7] = ' ';
-    memcpy(buf + 8, mons + 3 * (size_t)tm.tm_mon, 3);
+    memcpy(buf + 8, mons + 3 * (size_t)((uint)ymd.month() - 1), 3);
     buf[11] = ' ';
-    two(12, (tm.tm_year + 1900) / 100);
-    two(14, (tm.tm_year + 1900) % 100);
+    two(12, year / 100);
+    two(14, year % 100);
     buf[16] = ' ';
-    two(17, tm.tm_hour);
+    two(17, hms.hours().count());
     buf[19] = ':';
-    two(20, tm.tm_min);
+    two(20, hms.minutes().count());
     buf[22] = ':';
-    two(23, tm.tm_sec);
+    two(23, hms.seconds().count());
     memcpy(buf + 25, " GMT", 5);
     return buf;
 }
@@ -309,15 +316,12 @@ void HTTPServerSocket::readpost() {
 		return;
 	    }
 	} else {
-	    const char *b = postdata + pos;
-	    auto [e, ec] = from_chars(b, lf, chunksize, 16);
+	    const string_view line(postdata + pos, (size_t)(lf - 1 -
+		(postdata + pos)));
+	    const size_t ext = min(line.find_first_of("; \t"), line.size());
 
-	    if (ec == errc::result_out_of_range) {
-		error(413, true);
-		return;
-	    }
-	    if (ec != errc() || (e < lf - 1 && (!string_view("; \t").contains(
-		*e) || memchr(e, '\r', (size_t)(lf - 1 - e))))) {
+	    if (!parsenum(line.substr(0, ext), chunksize, 16) ||
+		line.find('\r', ext) != line.npos) {
 		error(400, true);
 		return;
 	    }
@@ -464,7 +468,8 @@ void HTTPServerSocket::parse(void) {
 	error(400, true);
 	return;
     }
-    if (strnicmp(prot, "HTTP/", 5) != 0 || (uchar)(prot[5] - '0') > 9 ||
+    // RFC 9112 2.3: HTTP-name is case-sensitive
+    if (strncmp(prot, "HTTP/", 5) != 0 || (uchar)(prot[5] - '0') > 9 ||
 	prot[6] != '.' || (uchar)(prot[7] - '0') > 9 || prot[8]) {
 	prot = "HTTP/1.0";
 	error(400, true);
@@ -532,7 +537,7 @@ void HTTPServerSocket::parse(void) {
 	    }
 	    it->second = p;
 	}
-	if (!crlf || !end[1])
+	if (!crlf)
 	    break;
 	buf = end + 2;
     }
@@ -558,15 +563,12 @@ void HTTPServerSocket::parse(void) {
 	chunkin = 0;
 	postsz = (ulong)-1;
     } else if ((val = attr("content-length")) != nullptr) {
-	auto [e, ec] = from_chars(val, val + strlen(val), postsz);
-
-	if (ec == errc::result_out_of_range || (ec == errc() && postsz >
-	    MaxBody)) {
-	    error(413, true);
+	if (!parsenum(val, postsz)) {
+	    error(400, true);
 	    return;
 	}
-	if (ec != errc() || *e) {
-	    error(400, true);
+	if (postsz > MaxBody) {
+	    error(413, true);
 	    return;
 	}
     }
@@ -624,12 +626,9 @@ void HTTPServerSocket::exec(void) {
     }
 }
 
-size_t HTTPServerSocket::unescape(char *s, bool plus) {
-    return URL::unescape(s, plus);
-}
-
-bool HTTPServerSocket::urldecode(char *buf, attrmap &amap) {
-    amap.clear();
+// split before unescaping so an encoded '&' or '=' stays in its field
+template<class F>
+bool HTTPServerSocket::splitargs(char *buf, const F &f) {
     while (buf) {
 	char *rest = strchr(buf, '&');
 	char *eq;
@@ -638,14 +637,12 @@ bool HTTPServerSocket::urldecode(char *buf, attrmap &amap) {
 	    *rest++ = '\0';
 	buf += strspn(buf, " \t");
 	if (*buf) {
-	    // split before unescaping so an encoded '=' stays in its field
-	    if ((eq = strchr(buf, '=')) != nullptr)
+	    if ((eq = strchr(buf, '=')) != nullptr) {
 		*eq++ = '\0';
-	    unescape(buf);
-	    if (eq)
-		unescape(eq);
-	    amap[buf] = eq ? eq : "";
-	    if (amap.size() > MaxArgs)
+		URL::unescape(eq);
+	    }
+	    URL::unescape(buf);
+	    if (!f(buf, eq))
 		return false;
 	}
 	buf = rest;
@@ -653,15 +650,12 @@ bool HTTPServerSocket::urldecode(char *buf, attrmap &amap) {
     return true;
 }
 
-void HTTPServerSocket::keepalive(void) {
-    const bool http11 = prot[7] == '1';
-    const char *pragma;
-
-    ka = !connclose && (http11 || connkeepalive || ((pragma = attr("Pragma")) &&
-	stringieq(pragma, "keep-alive")));
-    // only a change from the protocol default needs a header
-    if (ka != http11)
-	hdrs.write(ka ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
+bool HTTPServerSocket::urldecode(char *buf, attrmap &amap) {
+    amap.clear();
+    return splitargs(buf, [&amap](const char *key, const char *val) {
+	amap[key] = val ? val : "";
+	return amap.size() <= MaxArgs;
+    });
 }
 
 void HTTPServerSocket::send(void) {
@@ -819,13 +813,13 @@ void HTTPServerSocket::reply(int fd, ulong len) {
 
     if ((hdl = CreateFileMapping((HANDLE)(ullong)fd, NULL, PAGE_READONLY, 0,
 	(DWORD)len, NULL)) == nullptr) {
-	error(404);
+	error(500);
 	return;
     }
     if ((fmap = (char *)MapViewOfFile(hdl, FILE_MAP_READ, 0, 0, len)) ==
 	nullptr) {
 	CloseHandle(hdl);
-	error(404);
+	error(500);
 	return;
     }
     CloseHandle(hdl);
@@ -852,20 +846,11 @@ void HTTPServerSocket::sendmetrics(bool close) {
     if (val)
 	(void)from_chars(val, val + strlen(val), top);
     // name[] may repeat so scan the raw query
-    for (char *p = q.data(), *rest; p && *p; p = rest) {
-	char *eq;
-
-	if ((rest = strchr(p, '&')) != nullptr)
-	    *rest++ = '\0';
-	if ((eq = strchr(p, '=')) == nullptr)
-	    continue;
-	*eq++ = '\0';
-	unescape(p);
-	if (!strcmp(p, "name[]")) {
-	    unescape(eq);
-	    w.filter(eq);
-	}
-    }
+    (void)splitargs(q.data(), [&w](const char *key, const char *v) {
+	if (v && !strcmp(key, "name[]"))
+	    w.filter(v);
+	return true;
+    });
     metrics(w);
     if (top)
 	w.timing(dtiming, top);
@@ -877,6 +862,8 @@ void HTTPServerSocket::sendmetrics(bool close) {
 void HTTPServerSocket::status(uint sts, string_view mime, time_t mtime,
     string_view str, bool close) {
     char dt[30];
+    const bool http11 = prot[7] == '1';
+    const char *pragma;
 
     if (str.empty())
 	str = statusmsg(sts);
@@ -884,7 +871,6 @@ void HTTPServerSocket::status(uint sts, string_view mime, time_t mtime,
     ss.reset();
     hdrs.writev(prot, ' ', sts, ' ', str, CRLF);
     if (date) {
-	// gmtime_r takes a global lock: format once per second per thread
 	static thread_local char now[30];
 	static thread_local time_t last;
 
@@ -903,9 +889,13 @@ void HTTPServerSocket::status(uint sts, string_view mime, time_t mtime,
     if (close || postin < postsz) {
 	hdrs.write("Connection: close\r\n");
 	ka = false;
-    } else {
-	keepalive();
+	return;
     }
+    ka = !connclose && (http11 || connkeepalive || ((pragma = attr("pragma")) &&
+	stringieq(pragma, "keep-alive")));
+    // only a change from the protocol default needs a header
+    if (ka != http11)
+	hdrs.write(ka ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
 }
 
 void HTTPServerSocket::header(string_view attr, string_view val) {
@@ -935,6 +925,7 @@ void HTTPServerSocket::metrics(PrometheusWriter &w) const {
     w.gauge({"http_server_open_connections", "Open HTTP connections"},
 	(double)stats.conns.load(memory_order_relaxed));
     stats.requests.report(w, "http_server");
+    w.process();
     cntrstats.report(w);
     gaugestats.report(w);
     gdstats.report(w);
@@ -970,7 +961,7 @@ void HTTPServerSocket::get(bool head) {
 	const size_t n = s.size();
 
 	s += path;
-	s.resize(n + unescape(s.data() + n, false));
+	s.resize(n + URL::unescape(s.data() + n, false));
 #ifdef _WIN32
 	if (string_view(s).substr(n).contains('\\')) {
 	    error(403);
@@ -1004,13 +995,14 @@ void HTTPServerSocket::get(bool head) {
 	error(403);
 	return;
     }
-    if ((val = attr("if-modified-since")) != nullptr &&
-	parse_date(achartotchar(val)) >= statbuf.st_mtime)
-	sts = 304;
-    else if ((val = attr("if-unmodified-since")) != nullptr &&
+    // RFC 9110 13.2.2: If-Unmodified-Since precedes If-Modified-Since
+    if ((val = attr("if-unmodified-since")) != nullptr &&
 	(since = parse_date(achartotchar(val))) != 0 &&
 	since < statbuf.st_mtime)
 	sts = 412;
+    else if ((val = attr("if-modified-since")) != nullptr &&
+	parse_date(achartotchar(val)) >= statbuf.st_mtime)
+	sts = 304;
 #ifdef _WIN32
     if (sts == 200 && statbuf.st_size >= (ulong)-1) {
 	::close(fd);

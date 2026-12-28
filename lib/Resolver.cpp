@@ -91,6 +91,9 @@ ResolverResponse::ResolverResponse(const uchar *data, uint size, uint qend):
 }
 
 ResolverResponse ResolverResponse::aged(uint secs, uint stale) const {
+    if (!secs && !stale)
+	return *this;
+
     ResolverResponse r;
     auto p = make_shared_for_overwrite<uchar[]>(len);
     uchar *b = p.get();
@@ -384,7 +387,7 @@ int Resolver::Query::wire_name(uchar *out, string_view name, uint &n) {
 }
 
 void Resolver::Query::finish(uint qsz, ushort optsize) {
-    memset(buf, 0, HDRLEN);
+    fill_n(buf, HDRLEN, 0);
     buf[2] = 0x01;				// RD
     buf[5] = 1;					// QDCOUNT
     optsz = optsize;
@@ -392,7 +395,7 @@ void Resolver::Query::finish(uint qsz, ushort optsize) {
     if (optsize) {
 	uchar *p = buf + qlen;
 
-	memset(p, 0, OPTLEN);
+	fill_n(p, OPTLEN, 0);
 	p[2] = 41;				// OPT
 	p[3] = (uchar)(optsize >> 8);		// UDP payload size
 	p[4] = (uchar)optsize;
@@ -404,22 +407,41 @@ class Resolver::SysConfig {
 public:
     // path is a resolv.conf(5) file; if empty Windows asks the adapters
     static SysConfig load(const tstring &path);
+    // C deduces from delims so strings convert to the view
+    template<class C, class F>
+    static void split(type_identity_t<basic_string_view<C>> s, const C
+	*delims, F fn) {
+	size_t b = 0;
+
+	while ((b = s.find_first_not_of(delims, b)) != s.npos) {
+	    const size_t e = s.find_first_of(delims, b);
+
+	    fn(s.substr(b, e == s.npos ? e : e - b));
+	    if (e == s.npos)
+		break;
+	    b = e;
+	}
+    }
+
+    void domains(string_view list, bool first = false);
 
     vector<Sockaddr> servers;
     vector<string> search;
-    uint attempts = 3, ndots = 1, timeout = 5;
+    uint attempts = 2, ndots = 1, timeout = 5;	// glibc defaults
     bool noaaaa = false, notld = false, usevc = false;
 
 private:
 #ifdef _WIN32
     static void adapters(vector<Sockaddr> &all);
 #endif
+    void options(string_view list);
     void read(const tstring &path, vector<Sockaddr> &all);
 };
 
 Resolver::SysConfig Resolver::SysConfig::load(const tstring &path) {
     SysConfig sys;
     vector<Sockaddr> all;
+    const char *env;
 
     if (!path.empty())
 	sys.read(path, all);
@@ -427,9 +449,13 @@ Resolver::SysConfig Resolver::SysConfig::load(const tstring &path) {
     else
 	adapters(all);
 #endif
+    if ((env = getenv("LOCALDOMAIN")) != nullptr)
+	sys.domains(env);
+    if ((env = getenv("RES_OPTIONS")) != nullptr)
+	sys.options(env);
     // a local caching nameserver is used only when it is the sole server
     ranges::copy_if(all, back_inserter(sys.servers),
-	[](const Sockaddr &sa) { return !sa.localhost(); });
+	[](const Sockaddr &sa) { return sa.ip() != T("127.0.0.1"); });
     if (sys.servers.empty())
 	sys.servers = std::move(all);
     return sys;
@@ -464,8 +490,42 @@ void Resolver::SysConfig::adapters(vector<Sockaddr> &all) {
 }
 #endif
 
-// glibc limits and defaults; other keywords and options (sortlist, rotate,
-// edns0, ...) don't apply and are ignored
+void Resolver::SysConfig::domains(string_view list, bool first) {
+    search.clear();
+    split(list, ", \t", [&](string_view tok) {
+	if (tok == "." || (first && !search.empty()))	// root: tried as-is
+	    return;
+
+	string &d = search.emplace_back(tok);
+
+	ranges::transform(d, d.begin(), ascii_fold<char>);
+    });
+}
+
+// glibc limits; other options (rotate, edns0, ...) don't apply
+void Resolver::SysConfig::options(string_view list) {
+    split(list, " \t", [this](string_view tok) {
+	const size_t c = tok.find(':');
+	uint v = 0;
+
+	if (c != tok.npos)
+	    from_chars(tok.data() + c + 1, tok.data() + tok.size(), v);
+	if (tok.starts_with("ndots:"))		// 0 is valid
+	    ndots = min(v, 15U);
+	else if (v && tok.starts_with("timeout:"))
+	    timeout = min(v, 30U);
+	else if (v && tok.starts_with("attempts:"))
+	    attempts = min(v, 5U);
+	else if (tok == "no-aaaa")
+	    noaaaa = true;
+	else if (tok == "no-tld-query" || tok == "no_tld_query")
+	    notld = true;
+	else if (tok == "use-vc")
+	    usevc = true;
+    });
+}
+
+// sortlist and unknown keywords are ignored
 void Resolver::SysConfig::read(const tstring &path, vector<Sockaddr> &all) {
     ifstream in(path.c_str());
     string line;
@@ -486,35 +546,12 @@ void Resolver::SysConfig::read(const tstring &path, vector<Sockaddr> &all) {
 		all.push_back(sa);
 	    }
 	} else if (key == "search" || key == "domain") {
+	    getline(ss, tok);
 	    searched = true;
-	    search.clear();
-	    while (ss >> tok) {
-		if (tok == ".")		// the root: names are tried as-is
-		    continue;
-		ranges::transform(tok, tok.begin(), ascii_fold<char>);
-		search.push_back(tok);
-		if (key == "domain")
-		    break;
-	    }
+	    domains(tok, key == "domain");
 	} else if (key == "options") {
-	    while (ss >> tok) {
-		const size_t c = tok.find(':');
-		const uint v = c == string::npos ? 0 :
-		    (uint)strtoul(tok.c_str() + c + 1, nullptr, 10);
-
-		if (tok.starts_with("ndots:"))		// 0 is valid
-		    ndots = min(v, 15U);
-		else if (v && tok.starts_with("timeout:"))
-		    timeout = min(v, 30U);
-		else if (v && tok.starts_with("attempts:"))
-		    attempts = min(v, 5U);
-		else if (tok == "no-aaaa")
-		    noaaaa = true;
-		else if (tok == "no-tld-query" || tok == "no_tld_query")
-		    notld = true;
-		else if (tok == "use-vc")
-		    usevc = true;
-	    }
+	    getline(ss, tok);
+	    options(tok);
 	}
     }
     if (!searched) {			// the host's own domain
@@ -523,12 +560,8 @@ void Resolver::SysConfig::read(const tstring &path, vector<Sockaddr> &all) {
 
 	buf[sizeof (buf) - 1] = '\0';
 	if (!gethostname(buf, sizeof (buf) - 1) && (dot = strchr(buf, '.'))
-	    != nullptr && dot[1]) {
-	    string d(dot + 1);
-
-	    ranges::transform(d, d.begin(), ascii_fold<char>);
-	    search.push_back(std::move(d));
-	}
+	    != nullptr && dot[1])
+	    domains(dot + 1);
     }
     if (all.empty())			// no nameserver lines
 	all.emplace_back(T("127.0.0.1"), (ushort)53, Sockaddr::UDP);
@@ -539,15 +572,19 @@ public:
     // stats the cache also updates for answers it stored from this server
     class Server: nocopy {
     public:
-	explicit Server(const tstring &ip): ckey(T("dns::cache(") + ip +
-	    T(")")), qkey(T("dns::query(") + ip + T(")")) {}
+	explicit Server(const tstring &ip): cname(T("dns::cache(") + ip +
+	    T(")")), qname(T("dns::query(") + ip + T(")")) {
+	    ckey.hash = stringhash(cname);
+	    qkey.hash = stringhash(qname);
+	}
 
 	void hit(void) {
 	    hits.fetch_add(1, memory_order_relaxed);
 	    dtiming.add(ckey, 0);
 	}
 
-	const tstring ckey, qkey;
+	const tstring cname, qname;	// before the keys that view them
+	strkey ckey{cname}, qkey{qname};
 	atomic<uint> hits = 0;
     };
 
@@ -748,15 +785,8 @@ private:
 	vector<unique_ptr<Sock>> socks;
     };
 
-    bool stale(const Retry &r) const {
-	const auto it = pending.find(r.id);
-
-	return it == pending.end() || it->second.sent != r.sent;
-    }
-
     void adjustWeight(Conn &c, usec_t usec, const Query *q, int err = 0,
 	usec_t now = 0);
-    void closeIdle(void);
     void failConn(Conn &c, int err, uint part = 0);
     void onReply(Conn &c, const uchar *p, uint n);
     Conn *pick(MuxReq &req, usec_t now, int &err);
@@ -771,9 +801,6 @@ private:
 	return rng * 0x2545F4914F6CDD1DULL;
     }
 
-    static double factor(usec_t avgtime) {
-	return 1.0 / (double)max<usec_t>(avgtime, 5000);
-    }
     static bool usable(Conn &c, usec_t now, int &err);
 
     DSP_DECLARE(Mux, onTimeout);
@@ -820,20 +847,18 @@ public:
 	vector<Mux::ServerStats> servers;
     };
 
-    Cache(Lock &lk, Dispatcher &d, const tstring &sect, bool tcp):
-	mux(d, *this, sect, tcp), lock(lk), section(sect) {}
+    // other is checked for a complete answer before sending a query
+    Cache(Lock &lk, Dispatcher &d, const tstring &sect, bool tcp, Cache
+	*peer = nullptr): mux(d, *this, sect, tcp), lock(lk), other(peer),
+	section(sect) {}
 
     Dispatcher &dispatcher(void) { return mux.dispatcher(); }
     ushort ednssize(void) const { return edns; }
-    void onError(ushort id, int err) { onResponse(id, ResolverResponse(err)); }
-    void onResponse(ushort id, const ResolverResponse &resp,
-	Mux::Server *server = nullptr) {
-	resolve(id, resp, nullptr, server);
-    }
-    // checked for a complete answer before sending a query
-    void peer(Cache &c) { other = &c; }
     void query(Request &dr, const Query &q);
     void refresh(const SysConfig &sys);
+    // want guards against an id reused after another path answered it
+    void resolve(ushort id, const ResolverResponse &resp, Mux::Server
+	*server = nullptr, const Request::Entry *want = nullptr);
     Stats stats(void);
 
 private:
@@ -854,24 +879,12 @@ private:
     bool expire_top(void);
     uint lifetime(const ResolverResponse &resp) const;
     ushort newid(void);
-    void resolve(ushort id, const ResolverResponse &resp, const Entry *want =
-	nullptr, Mux::Server *server = nullptr);
 
-    static ResolverResponse aged(const ResolverResponse &r, msec_t stored,
-	msec_t now) {
-	const uint secs = (uint)((now - stored) / 1000);
-
-	return secs ? r.aged(secs) : r;
-    }
     // NXDOMAIN or NODATA; errors are never cached
     static bool denial(const ResolverResponse &r) {
 	return r.rcode() == 3 || !r.ancount();
     }
     static Request *detach(Entry &e);
-    // RFC 8767 resolution failures: no reply, SERVFAIL or REFUSED
-    static bool failed(const ResolverResponse &r) {
-	return r.err() || r.rcode() == 2 || r.rcode() == 5;
-    }
     static void wait(Entry &e, Request &dr) {
 	dr.entry = &e;
 	dr.nextwaiter = e.waiters;
@@ -913,9 +926,17 @@ public:
 
 	DSP_DECLARE(Reloader, tick) {
 	    Impl &im = *resolver.impl;
+	    bool changed;
 
 	    timeout(tick);
-	    if (im.changed())
+	    {
+		const FastLocker lkr(im.rlock);
+
+		changed = (!im.rcpath.empty() && stamp(im.rcpath) !=
+		    im.rcstamp) || (!im.hostspath.empty() &&
+		    stamp(im.hostspath) != im.hoststamp);
+	    }
+	    if (changed)
 		resolver.refresh();
 	    else
 		im.scan();
@@ -927,13 +948,11 @@ public:
 
     Impl(Dispatcher &d, Resolver &r, const tstring &n): name(n),
 	section(T("dns.resolver.") + n), tcp(lock, d, section, true), udp(lock,
-	d, section, false), reloader(d, r) {
+	d, section, false, &tcp), reloader(d, r) {
 	loopback.emplace_back(T("127.0.0.1"), Sockaddr::UDP);
 	loopback.emplace_back(T("::1"), Sockaddr::UDP6);
-	udp.peer(tcp);
     }
 
-    bool changed(void);
     // interface addresses for addrconfig and the host's own name
     void scan(void);
     // RFC 6724 destination order using sources from connected UDP probes
@@ -941,19 +960,6 @@ public:
 
     static void load_hosts(const tstring &path, HostMap &names, RevMap &addrs);
     static Stamp stamp(const tstring &path);
-    template<class F>
-    static void split(tstring_view s, const tchar *delims, F fn) {
-	size_t b = 0;
-
-	while ((b = s.find_first_not_of(delims, b)) != tstring_view::npos) {
-	    const size_t e = s.find_first_of(delims, b);
-
-	    fn(s.substr(b, e == tstring_view::npos ? e : e - b));
-	    if (e == tstring_view::npos)
-		break;
-	    b = e;
-	}
-    }
 
     // lookup state guarded by lock
     bool addrconfig = true, have4 = false, have6 = false;
@@ -963,11 +969,12 @@ public:
     Lock lock;
     tstring name;
     uint ndots = 1;
-    bool noaaaa = false, notld = false, usevc = false;
+    bool noaaaa = false, notld = false;
     RevMap revmap;
     vector<string> search;
     tstring section;
     Cache tcp, udp;
+    atomic<bool> usevc = false;
 
     Lock plock;
     array<Socket, 2> probes{Socket(SOCK_DGRAM), Socket(SOCK_DGRAM)};
@@ -985,13 +992,6 @@ private:
     static uint scope(const in6_addr &a);
     static in6_addr v6addr(const Sockaddr &sa);
 };
-
-bool Resolver::Impl::changed(void) {
-    const FastLocker lkr(rlock);
-
-    return (!rcpath.empty() && stamp(rcpath) != rcstamp) ||
-	(!hostspath.empty() && stamp(hostspath) != hoststamp);
-}
 
 void Resolver::Impl::load_hosts(const tstring &path, HostMap &names, RevMap
     &addrs) {
@@ -1281,12 +1281,7 @@ void Resolver::Mux::refresh(const SysConfig &sys) {
 	}
     }
     nservers = max((uint)sys.servers.size(), 1U);
-    closeIdle();
-}
-
-// an inactive server's sockets go once no request awaits a reply from it;
-// lock held
-void Resolver::Mux::closeIdle(void) {
+    // an inactive server's sockets go once no request awaits a reply from it
     for (const auto &c : conns) {
 	if (c->active || c->closed || ranges::any_of(pending, [&c](const auto
 	    &p) { return p.second.slot(c.get()) >= 0; }))
@@ -1360,7 +1355,7 @@ void Resolver::Mux::TCPConn::Sock::onReadable(void) {
 		    in.resize(len + 2);
 		break;
 	    }
-	    if (len >= 3) {
+	    if (len >= HDRLEN) {
 		p[4] &= 0xfd;			// TC never applies over TCP
 		conn.mux.onReply(conn, p + 2, len);
 	    }
@@ -1587,7 +1582,7 @@ void Resolver::Mux::failConn(Conn &c, int err, uint part) {
     }
     lkr.unlock();
     for (const auto &[id, rv] : failed)
-	sink.onError(id, rv);
+	sink.resolve(id, ResolverResponse(rv));
 }
 
 void Resolver::Mux::onReply(Conn &c, const uchar *p, uint n) {
@@ -1596,7 +1591,8 @@ void Resolver::Mux::onReply(Conn &c, const uchar *p, uint n) {
     usec_t now, usec = 0;
     uint qsz;
     MuxReq *req;
-    int rv;
+    bool retry;
+    int err, rv;
     Locker lkr(lock);
 
     if (n < HDRLEN || !(p[2] & 0x80))		// QR
@@ -1605,6 +1601,8 @@ void Resolver::Mux::onReply(Conn &c, const uchar *p, uint n) {
     if ((it = pending.find(id)) == pending.end())
 	return;
     req = &it->second;
+    if (req->slot(&c) < 0)			// never asked this server
+	return;
     if (n < req->q.qsize() || be16(p + 4) != 1 ||
 	memcmp(req->q.data() + HDRLEN, p + HDRLEN, req->q.qsize() - HDRLEN)) {
 	dlogt(Log::mod(T("dns")), Log::kv(T("drop"), T("question-mismatch")),
@@ -1620,7 +1618,7 @@ void Resolver::Mux::onReply(Conn &c, const uchar *p, uint n) {
 	    return;
 	pending.erase(it);
 	lkr.unlock();
-	sink.onError(id, rv);
+	sink.resolve(id, ResolverResponse(rv));
 	return;
     }
     qsz = req->q.qsize();
@@ -1632,11 +1630,18 @@ void Resolver::Mux::onReply(Conn &c, const uchar *p, uint n) {
 	c.dursum += usec;
 	adjustWeight(c, usec, &req->q);
     }
-    pending.erase(it);
+    // glibc tries the next server after SERVFAIL, NOTIMP or REFUSED
+    retry = (rv == 2 || rv == 4 || rv == 5) && now - req->first < maxtime &&
+	ranges::any_of(conns, [&](const auto &o) {
+	    return req->slot(o.get()) < 0 && usable(*o, now, err);
+	}) && !sendQuery(*req, now);
+    if (!retry)
+	pending.erase(it);
     lkr.unlock();
     if (usec)
 	dtiming.add(c.qkey, usec);
-    sink.onResponse(id, ResolverResponse(p, n, qsz), &c);
+    if (!retry)
+	sink.resolve(id, ResolverResponse(p, n, qsz), &c);
 }
 
 void Resolver::Mux::onTimeout(void) {
@@ -1674,11 +1679,19 @@ void Resolver::Mux::onTimeout(void) {
     }
     lkr.unlock();
     for (const auto &[id, rv] : failed)
-	sink.onError(id, rv);
+	sink.resolve(id, ResolverResponse(rv));
 }
 
 // prefers servers this request hasn't used, weighted by speed
 Resolver::Mux::Conn *Resolver::Mux::pick(MuxReq &req, usec_t now, int &err) {
+    const auto factor = [](usec_t avgtime) {
+	return 1.0 / (double)max<usec_t>(avgtime, 5000);
+    };
+    const auto stale = [this](const Retry &r) {
+	const auto it = pending.find(r.id);
+
+	return it == pending.end() || it->second.sent != r.sent;
+    };
     Conn *lru = nullptr, *pick = nullptr;
     double total = 0.0;
     int lruslot = -1;
@@ -1829,10 +1842,10 @@ void Resolver::Cache::query(Request &dr, const Query &q) {
 		++stalehits;
 	    lkr.unlock();
 	    server->hit();
-	    dr.sendResponse(stale ? resp.aged(0, STALE_TTL) : aged(resp, stored,
-		now));
+	    dr.sendResponse(stale ? resp.aged(0, STALE_TTL) : resp.aged((uint)
+		((now - stored) / 1000)));
 	    if (pre && (rv = mux.query(q, pid)) != 0)
-		resolve(pid, ResolverResponse(rv), pre);
+		resolve(pid, ResolverResponse(rv), nullptr, pre);
 	    return;
 	}
     }
@@ -1855,7 +1868,7 @@ void Resolver::Cache::query(Request &dr, const Query &q) {
     ++pending;
     lkr.unlock();
     if ((rv = mux.query(q, id)))
-	resolve(id, ResolverResponse(rv), e);
+	resolve(id, ResolverResponse(rv), nullptr, e);
 }
 
 void Resolver::Cache::refresh(const SysConfig &sys) {
@@ -1921,7 +1934,9 @@ Resolver::Request *Resolver::Cache::complete(Node &node, const ResolverResponse
     }
     if (e.expires && now < e.expires)
 	return dr;
-    if (e.expires && servestale && failed(resp)) {
+    // RFC 8767 resolution failures: no reply, SERVFAIL or REFUSED
+    if (e.expires && servestale && (resp.err() || resp.rcode() == 2 ||
+	resp.rcode() == 5)) {
 	out = e.resp.aged(0, STALE_TTL);
 	e.recheck = now + STALE_RECHECK;
 	for (const Request *w = dr; w; w = w->nextwaiter)
@@ -1981,7 +1996,7 @@ uint Resolver::Cache::lifetime(const ResolverResponse &resp) const {
 	if (n != resp.ancount())
 	    return 0;
     }
-    for (const auto &rr : resp.authority())
+    for (const auto &rr : n ? ResolverResponse::Records() : resp.authority())
 	if (rr.type == DNSType::SOA && rr.rdata.size() >= 22)
 	    t = (min)({ t, ttl(rr.ttl),
 		ttl(be32(rr.rdata.data() + rr.rdata.size() - 4)) });
@@ -2017,10 +2032,9 @@ Resolver::Request *Resolver::Cache::detach(Entry &e) {
     return head;
 }
 
-// want guards against an id reused after another path answered it
 // waiters are woken after unlocking so other lookups don't queue behind them
 void Resolver::Cache::resolve(ushort id, const ResolverResponse &resp,
-    const Entry *want, Mux::Server *server) {
+    Mux::Server *server, const Entry *want) {
     Locker lkr(lock);
     Request *dr = nullptr;
     ResolverResponse stale;		// set by complete() to replace resp
@@ -2164,10 +2178,10 @@ void Resolver::refresh(void) {
     const Config &cfg = im.udp.dispatcher().config();
     const tchar *sect = im.section.c_str();
 #ifdef _WIN32
+    const tchar *root = tgetenv(T("SystemRoot"));
     const tstring rc(cfg.get(T("resolvconf"), T(""), sect));
-    const tstring hosts(cfg.get(T("hosts"), tstring(achartotstring(getenv(
-	"SystemRoot") ? getenv("SystemRoot") : "C:\\Windows")) +
-	T("\\System32\\drivers\\etc\\hosts"), sect));
+    const tstring hosts(cfg.get(T("hosts"), tstring(root ? root :
+	T("C:\\Windows")) + T("\\System32\\drivers\\etc\\hosts"), sect));
 #else
     const tstring rc(cfg.get(T("resolvconf"), T("/etc/resolv.conf"), sect));
     const tstring hosts(cfg.get(T("hosts"), T("/etc/hosts"), sect));
@@ -2198,7 +2212,7 @@ void Resolver::refresh(void) {
     im.loaded = true;
     if (!ns.empty()) {
 	sys.servers.clear();
-	Impl::split(ns, T(", \t"), [&sys](tstring_view tok) {
+	SysConfig::split(ns, T(", \t"), [&sys](tstring_view tok) {
 	    const tstring t(tok);
 	    Sockaddr sa;
 
@@ -2212,19 +2226,9 @@ void Resolver::refresh(void) {
 	    sys.servers.push_back(sa);
 	});
     }
-    if (cfg.exists(T("search"), sect)) {
-	sys.search.clear();
-	Impl::split(cfg.get(T("search"), nullptr, sect), T(", \t"),
-	    [&sys](tstring_view tok) {
-	    string s(tstringtoastring(tok));
-
-	    if (s == ".")
-		return;
-	    ranges::transform(s, s.begin(), ascii_fold<char>);
-	    sys.search.push_back(std::move(s));
-	});
-    }
-    sys.ndots = cfg.get(T("ndots"), sys.ndots, sect);
+    if (cfg.exists(T("search"), sect))
+	sys.domains(tstringtoastring(cfg.get(T("search"), nullptr, sect)));
+    sys.ndots = min(cfg.get(T("ndots"), sys.ndots, sect), 15U);
     im.scan();
 
     Locker lkr(im.lock);
@@ -2237,7 +2241,7 @@ void Resolver::refresh(void) {
     im.ndots = sys.ndots;
     im.noaaaa = sys.noaaaa;
     im.notld = sys.notld;
-    im.usevc = sys.usevc;
+    im.usevc.store(sys.usevc, memory_order_relaxed);
     im.search = std::move(sys.search);
     lkr.unlock();
     im.udp.refresh(sys);
@@ -2354,6 +2358,8 @@ void Resolver::Request::query(DispatchCallback cb, ResolverResponse *out,
     Resolver::Impl &im = *resolver.impl;
     Resolver::Query q;
 
+    if (im.usevc.load(memory_order_relaxed))
+	mode = DNSMode::TCP;
     caller = cb;
     o_resp = out;
     fallback = tcpfallback && mode == DNSMode::UDP;
@@ -2443,7 +2449,6 @@ void Resolver::Addr::lookup(DispatchCallback cb, string_view name, ushort p) {
 	    if (!absolute && asis)
 		names.push_back(host);
 	}
-	mode = im.usevc ? DNSMode::TCP : DNSMode::UDP;
 	legs[0].active = v4 || !v6;
 	legs[1].active = v6;
     }
@@ -2549,8 +2554,8 @@ void Resolver::Addr::send(void) {
     }
     for (size_t i = 0; i < legs.size(); ++i) {
 	if (active[i])
-	    legs[i].dr.query({ legs[i], Leg::done }, &legs[i].resp, mode,
-		names[idx], legs[i].type, DNSClass::INTERNET, true);
+	    legs[i].dr.query({ legs[i], Leg::done }, &legs[i].resp,
+		DNSMode::UDP, names[idx], legs[i].type, DNSClass::INTERNET, true);
     }
 }
 
@@ -2653,9 +2658,13 @@ void Resolver::Name::done(void) {
     caller.ready();
 }
 
-void Resolver::Name::lookup(DispatchCallback cb, const Sockaddr &addr) {
+void Resolver::Name::lookup(DispatchCallback cb, const Sockaddr &in) {
     static constexpr char hex[] = "0123456789abcdef";
+    Sockaddr addr(in);
+    in_addr a4;
 
+    if (addr.v4addr(&a4))			// glibc maps to in-addr.arpa
+	addr.ip(span((const uchar *)&a4, sizeof (a4)));
     caller = cb;
     host.clear();
     result = 0;

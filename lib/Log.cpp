@@ -237,25 +237,17 @@ bool Log::LogFile::reopen(void) {
 	    const struct tm *tm = gmt ? gmtime_r(&now, &tmbuf) :
 		localtime_r(&now, &tmbuf);
 
-	    if (!tm) {
-		close();
-		fd = -3;
-		return false;
+	    if (tm && tstrftime(buf, std::size(buf), file.c_str(), tm)) {
+		if (!tlink(path.c_str(), buf))
+		    break;
+		if (errno == EEXIST) {
+		    ++now;
+		    continue;
+		}
 	    }
-	    if (!tstrftime(buf, std::size(buf), file.c_str(), tm)) {
-		close();
-		fd = -3;
-		return false;
-	    }
-	    if (!tlink(path.c_str(), buf)) {
-		break;
-	    } else if (errno == EEXIST) {
-		++now;
-	    } else {
-		close();
-		fd = -3;
-		return false;
-	    }
+	    close();
+	    fd = -3;
+	    return false;
 	}
     }
     return true;
@@ -1057,7 +1049,6 @@ tbufferstream &Log::quote(tbufferstream &os, tstring_view s) {
 }
 
 void Log::set(const Config &cfg, const tchar *sect) {
-    tstring::size_type pos;
     tstring s;
 
     stop();
@@ -1078,8 +1069,7 @@ void Log::set(const Config &cfg, const tchar *sect) {
 	cfg.get(T("mail.host"), T("mail:25"), sect).c_str());
     if (src.empty()) {
 	src = cfg.prefix();
-	if ((pos = src.find_last_of(T('.'))) != src.npos)
-	    src.erase(0, pos + 1);
+	src.erase(0, src.find_last_of(T('.')) + 1);	// npos + 1 is 0
     }
     syslogenable = cfg.get(T("syslog.enable"), false, sect);
     _syslog(str2enum(cfg.get(T("syslog.level"), T("err"), sect).c_str()),

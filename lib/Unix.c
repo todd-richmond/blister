@@ -87,18 +87,31 @@ static int procstats(pid_t pid, struct pidstat *psbuf, int full) {
 #elif defined(__linux__)
     char buf[512];
     FILE *f;
-    ulong pages, rpages;
+    int fd;
+    ssize_t len;
+    const char *p;
+    ulong stime, utime, vsize;
+    long rss, hz;
 
-    snprintf(buf, sizeof (buf), "/proc/%ld/statm", (long)pid);
-    if ((f = fopen(buf, "r")) == NULL)
+    snprintf(buf, sizeof (buf), "/proc/%ld/stat", (long)pid);
+    if ((fd = open(buf, O_RDONLY | O_CLOEXEC)) == -1)
 	return -1;
-    if (fscanf(f, "%lu %lu", &pages, &rpages) == 2) {
-	long pgkb = sysconf(_SC_PAGESIZE) / 1024;
-
-	psbuf->sz = pages * (ulong)pgkb;
-	psbuf->rss = rpages * (ulong)pgkb;
-    }
-    fclose(f);
+    len = read(fd, buf, sizeof (buf) - 1);
+    close(fd);
+    if (len <= 0)
+	return -1;
+    buf[len] = '\0';
+    // fields 14, 15, 23 and 24 after the parenthesized command
+    if ((p = strrchr(buf, ')')) == NULL || sscanf(p + 2, "%*c %*d %*d %*d "
+	"%*d %*d %*u %*u %*u %*u %*u %lu %lu %*d %*d %*d %*d %*d %*d %*u %lu "
+	"%ld", &utime, &stime, &vsize, &rss) != 4)
+	return -1;
+    hz = sysconf(_SC_CLK_TCK);
+    psbuf->stime = stime * 1000 / (ulong)hz;
+    psbuf->utime = utime * 1000 / (ulong)hz;
+    psbuf->sz = vsize / 1024;
+    psbuf->pss = psbuf->rss = (ulong)rss * (ulong)(sysconf(_SC_PAGESIZE) /
+	1024);
     if (!full)
 	return 0;
     snprintf(buf, sizeof (buf), "/proc/%ld/smaps_rollup", (long)pid);
@@ -115,27 +128,6 @@ static int procstats(pid_t pid, struct pidstat *psbuf, int full) {
 	}
 	fclose(f);
     }
-    if (!psbuf->pss)
-	psbuf->pss = psbuf->rss;
-    snprintf(buf, sizeof (buf), "/proc/%ld/stat", (long)pid);
-    if ((f = fopen(buf, "r")) == NULL)
-	return -1;
-    if (fgets(buf, (int)sizeof (buf), f) != NULL) {
-	const char *p = strrchr(buf, ')');
-	char c;
-	long d;
-	ulong u, stime, utime;
-
-	if (p && sscanf(p + 2,
-	    "%c %ld %ld %ld %ld %ld %lu %lu %lu %lu %lu %lu %lu", &c, &d, &d, &d,
-	    &d, &d, &u, &u, &u, &u, &u, &utime, &stime) == 13) {
-	    long hz = sysconf(_SC_CLK_TCK);
-
-	    psbuf->stime = stime * 1000 / (ulong)hz;
-	    psbuf->utime = utime * 1000 / (ulong)hz;
-	}
-    }
-    fclose(f);
 #else
     (void)pid;
 #endif

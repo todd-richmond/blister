@@ -103,6 +103,7 @@ public:
 	naddrs = addrs;
 	udpsockets = sockets;
     }
+    void refuse(void) { refusing = true; }
     uint count(const string &name, bool tcp, ushort type = 0) {
 	const Locker lkr(mtx);
 	uint n = 0;
@@ -190,6 +191,7 @@ private:
     uint naddrs = 1;
     atomic<uint> nq = 0, ntc = 0;
     ushort portno = 0;
+    bool refusing = false;
     uint udpsockets = 4;
     vector<unique_ptr<UDPSock>> udps;
 };
@@ -397,6 +399,11 @@ bool FakeDNS::handle(const uchar *p, uint n, bool tcp,
 	else
 	    rr(an, q.type, 60, q.type == 1 ? v4 : v6);
 	ancount = 1;
+    }
+    if (refusing) {
+	rcode = 5;
+	an.clear();
+	ancount = 0;
     }
     if (nm == "bad.test") {
 	vector<uchar> req(p, p + n);
@@ -956,6 +963,7 @@ static void test_mxptr(void) {
     expect(getptr(T("192.0.2.99")) == 0 && nm == "myhost.test");
     expect(getptr(T("192.0.2.1")) == 0 && nm == "ptr.test");
     expect(getptr(T("2001:db8::1")) == 0 && nm == "ptr6.test");
+    expect(getptr(T("::ffff:192.0.2.1")) == 0 && nm == "ptr.test");
     expect(getptr(T("192.0.2.200")) == ENOENT && nm.empty());
 }
 
@@ -1022,6 +1030,37 @@ static void test_resolvconf(FakeDNS &dns, Resolver &rc) {
     expect(w2.wait() && ra.err() == ENOENT);
     expect(dns.count("rcx.dom.test", true) == 1);
     expect(dns.count("rcx", true) + dns.count("rcx", false) == 0);
+
+    Waiter &w3 = keep<Waiter>(*dsp);
+    Resolver::MX &mx = keep<Resolver::MX>(rc);
+
+    mx.lookup({ w3, Waiter::done }, "rcmx.test");
+    expect(w3.wait() && mx.err() == 0);
+    expect(dns.count("rcmx.test", true, 15) == 1);
+}
+
+#ifndef _WIN32
+// LOCALDOMAIN replaces the file's search list; RES_OPTIONS ndots:1 asks e.x
+static void test_env(FakeDNS &dns, Resolver &env) {
+    vector<tstring> ips;
+    Resolver *saved = res;
+
+    res = &env;
+    expect(lookup("e", ips) == 0 && ips.size() == 1);
+    expect(dns.count("e.env.test", true) == 1);
+    expect(lookup("e.x", ips) == 0 && ips.size() == 1);
+    expect(dns.count("e.x", true, 1) == 1 && !dns.count("e.x.env.test", true));
+    res = saved;
+}
+#endif
+
+// a refused query moves on to the next server
+static void test_refused(FakeDNS &dns, FakeDNS &bad, Resolver &multi) {
+    for (const char *nm : {"r1.test", "r2.test"}) {
+	expect(a_ip(ask(nm, DNSType::A, DNSMode::UDP, false, &multi)) ==
+	    "192.0.2.1");
+	expect(bad.count(nm, false) == 1 && dns.count(nm, false) == 1);
+    }
 }
 
 // corrupt replies must complete without crashing or reading out of bounds
@@ -1077,7 +1116,7 @@ static void test_prime(FakeDNS &dns, Resolver &rc) {
 static int unit(void) {
     Config cfg;
     Dispatcher d(cfg);
-    FakeDNS dns(d);
+    FakeDNS bad(d), dns(d);
     const tstring hosts(T("dnstest.hosts"));
     const tstring rcfile(T("dnstest.resolv"));
     tchar port[8];
@@ -1087,6 +1126,11 @@ static int unit(void) {
 	return 1;
     }
     if (!dns.start()) {
+	tcerr << T("dnstest: unable to start nameserver") << endl;
+	return 1;
+    }
+    bad.refuse();
+    if (!bad.start()) {
 	tcerr << T("dnstest: unable to start nameserver") << endl;
 	return 1;
     }
@@ -1113,7 +1157,15 @@ static int unit(void) {
 	"options ndots:2 no-aaaa use-vc no-tld-query\n";
     cfg.set(T("nameservers"), ns.c_str(), T("dns.resolver.rc"));
     cfg.set(T("resolvconf"), rcfile.c_str(), T("dns.resolver.rc"));
-    Resolver plain, rc, resolver;
+    cfg.set(T("nameservers"), ns.c_str(), T("dns.resolver.env"));
+    cfg.set(T("resolvconf"), rcfile.c_str(), T("dns.resolver.env"));
+    to_str(port, port + std::size(port), bad.port());
+    // bad first: without balance it is always asked first
+    cfg.set(T("nameservers"), (tstring(T("127.0.0.1:")) + port + T(",") +
+	ns).c_str(), T("dns.resolver.multi"));
+    cfg.set(T("balance"), false, T("dns.resolver.multi"));
+    cfg.set(T("hosts"), T(""), T("dns.resolver.multi"));
+    Resolver env, multi, plain, rc, resolver;
 
     dsp = &d;
     res = &resolver;
@@ -1123,6 +1175,16 @@ static int unit(void) {
     resolver.refresh();
     plain.refresh();
     rc.refresh();
+    multi.init(d, T("multi"));
+    multi.refresh();
+    env.init(d, T("env"));
+#ifndef _WIN32
+    (void)setenv("LOCALDOMAIN", "env.test", 1);
+    (void)setenv("RES_OPTIONS", "ndots:1", 1);
+    env.refresh();
+    (void)unsetenv("LOCALDOMAIN");
+    (void)unsetenv("RES_OPTIONS");
+#endif
     test_domains();
     test_packets();
     test_basic();
@@ -1140,6 +1202,10 @@ static int unit(void) {
     test_lookups();
     test_mxptr();
     test_resolvconf(dns, rc);
+#ifndef _WIN32
+    test_env(dns, env);
+#endif
+    test_refused(dns, bad, multi);
     test_stale(dns, rc);
     test_reload();
     test_corrupt();

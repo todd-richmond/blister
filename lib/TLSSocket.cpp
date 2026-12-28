@@ -1516,7 +1516,7 @@ bool TLSContext::layer(Socket &s, const tchar *host) const {
 		return fail();
 	} else if (verify && (key.empty() || !X509_VERIFY_PARAM_set1_ip_asc(
 	    SSL_get0_param(ssl), tstringtoachar(sa.ip())))) {
-	    return fail();		// no name: the cert must list the peer IP
+	    return fail();		// no name so cert must list the peer IP
 	}
     }
     l = new TLSLayer(ssl);
@@ -1566,12 +1566,11 @@ TLSContext &TLSContext::client(void) {
     return tc;
 }
 
-static constexpr ulong HANDSHAKE_TIMEOUT = 30UL * 1000;
-
 TLSContext HTTPTLSServer::tlsctx;
 
 void HTTPTLSServer::shake(void) {
     int ret;
+    static constexpr ulong HANDSHAKE_TIMEOUT = 30UL * 1000;
 
     if (error() || (ret = handshake(shake, HANDSHAKE_TIMEOUT)) < 0) {
 	dlogd(Log::mod(section()), Log::cmd(T("handshake")), Log::error(

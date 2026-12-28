@@ -115,14 +115,21 @@ public:
     void gauge(const PrometheusFamily &f, double val, PrometheusLabels labels =
 	{});
     void gaugehistogram(const PrometheusFamily &f, span<const double> bounds,
-	span<const uint64_t> counts, double sum, PrometheusLabels labels = {});
+	span<const uint64_t> counts, double sum, PrometheusLabels labels = {}) {
+	buckets(f, GaugeHistogram, bounds, counts, sum, labels);
+    }
     void histogram(const PrometheusFamily &f, span<const double> bounds,
-	span<const uint64_t> counts, double sum, PrometheusLabels labels = {});
+	span<const uint64_t> counts, double sum, PrometheusLabels labels = {}) {
+	buckets(f, Histogram, bounds, counts, sum, labels);
+    }
     void info(const PrometheusFamily &f, PrometheusLabels labels);
     // default labels from prometheus.labels and prometheus.label.<name>
     void labels(const Config &cfg);
+    // process_* CPU, memory, start time and descriptor metrics
+    void process(void);
     void stateset(const PrometheusFamily &f,
-	initializer_list<pair<string_view, bool>> states);
+	initializer_list<pair<string_view, bool>> states, PrometheusLabels
+	labels = {});
     void summary(const PrometheusFamily &f, ullong count, double sum,
 	PrometheusLabels labels = {});
     // keys with the most total time
@@ -145,18 +152,17 @@ private:
     bool utf8;
     static string_view pfx;
 
-    void buckets(Type type, span<const double> bounds, span<const uint64_t>
-	counts, double sum, PrometheusLabels labels);
+    void buckets(const PrometheusFamily &f, Type type, span<const double>
+	bounds, span<const uint64_t> counts, double sum, PrometheusLabels
+	labels);
     static void escape(string &s, string_view val);
     void family(const PrometheusFamily &f, Type type);
     void labelname(string &str, string_view n) const;
     static void number(string &s, double val);
-    void putlabel(string &out, const PrometheusLabel &l);
     template<class V> void sample(string_view suffix, PrometheusLabels labels,
 	V val, PrometheusLabels extra = {});
     static string underscore(string_view n, bool metric);
 
-    friend class PrometheusHTTPStats;
     friend class PrometheusMetrics;
 };
 
@@ -176,12 +182,16 @@ public:
     public:
 	// counter increment, gauge delta or distribution observation
 	void add(arithmetic auto val) {
-	    if (type == PrometheusWriter::Counter)
-		count.fetch_add((uint64_t)val, memory_order_relaxed);
-	    else if (type == PrometheusWriter::Gauge)
+	    if (type == PrometheusWriter::Counter) {
+		if constexpr (floating_point<decltype(val)>)
+		    sum.fetch_add(val, memory_order_relaxed);
+		else
+		    count.fetch_add((uint64_t)val, memory_order_relaxed);
+	    } else if (type == PrometheusWriter::Gauge) {
 		sum.fetch_add((double)val, memory_order_relaxed);
-	    else
+	    } else {
 		observe((double)val, true);
+	    }
 	}
 	// adds seconds
 	template<class R, class P> void add(chrono::duration<R, P> d) {
@@ -266,8 +276,6 @@ private:
     unordered_map<strhash_t, Series> smap;
     PrometheusWriter::Type type;
 
-    Series &create(const PrometheusStr &name, PrometheusLabels labels,
-	strhash_t hash);
     Family &family(const PrometheusStr &name);
 };
 

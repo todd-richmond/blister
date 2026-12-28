@@ -238,10 +238,6 @@ bool Sockaddr::service(const tchar *service, Proto proto) {
     return true;
 }
 
-bool Sockaddr::set(const addrinfo *ai) {
-    return set(ai, {});
-}
-
 bool Sockaddr::set(const addrinfo *ai, tstring_view reqhost) {
     requested = tstring(reqhost);
     family((sa_family_t)ai->ai_family);
@@ -335,10 +331,6 @@ bool Sockaddr::set(const tchar *host, const tchar *service, Proto proto) {
     set(ai, identity ? tstring_view(identity) : tstring_view());
     freeaddrinfo(ai);
     return true;
-}
-
-bool Sockaddr::set(const hostent *h) {
-    return set(h, {});
 }
 
 bool Sockaddr::set(const hostent *h, tstring_view reqhost) {
@@ -841,18 +833,24 @@ bool Socket::iowait(bool out) const {
 #ifndef _WIN32
 int Socket::pollone(socket_t fd, short events, uint msec) {
     pollfd p{fd, events, 0};
+    const int ready = SocketSet::pollfds(&p, 1, msec);
+
+    if (ready > 0 && (p.revents & POLLNVAL)) {
+	errno = EBADF;
+	return -1;
+    }
+    return ready;
+}
+
+int SocketSet::pollfds(pollfd *p, nfds_t n, uint msec) {
     const msec_t end = msec && msec != SOCK_INFINITE ? mticks() + msec : 0;
 
     for (;;) {
 	const int left = msec == SOCK_INFINITE ? -1 : (int)min(msec, (uint)INT_MAX);
-	const int ready = poll(&p, 1, left);
+	const int ready = poll(p, n, left);
 
-	if (ready > 0) {
-	    if (!(p.revents & POLLNVAL))
-		return ready;
-	    errno = EBADF;
-	    return -1;
-	}
+	if (ready > 0)
+	    return ready;
 	if (ready < 0 && !::interrupted(errno))
 	    return -1;
 	if (!left || (ready == 0 && msec <= (uint)INT_MAX))
@@ -1154,24 +1152,9 @@ bool SocketSet::ipoll(SocketSet &iset, SocketSet &eset, uint msec) const {
     eset.sz = eset.fds->fd_count;
     return true;
 #else
-    int ret;
-    uint u;
-
-    for (u = 0; u < sz; u++)
+    for (uint u = 0; u < sz; u++)
 	fds[u].events = POLLIN;
-    iset.clear();
-    eset.clear();
-    while ((ret = poll(fds.get(), sz, (int)msec)) < 0 && ::interrupted(errno))
-	;
-    if (ret <= 0)
-	return ret == 0;
-    for (u = 0; u < sz; u++) {
-	if (fds[u].revents & POLLIN)
-	    iset.set(fds[u].fd);
-	if (fds[u].revents & (POLLERR | POLLHUP))
-	    eset.set(fds[u].fd);
-    }
-    return true;
+    return pollsets(*this, &iset, nullptr, eset, msec);
 #endif
 }
 
@@ -1187,24 +1170,9 @@ bool SocketSet::opoll(SocketSet &oset, SocketSet &eset, uint msec) const {
     eset.sz = eset.fds->fd_count;
     return true;
 #else
-    int ret;
-    uint u;
-
-    for (u = 0; u < sz; u++)
+    for (uint u = 0; u < sz; u++)
 	fds[u].events = POLLOUT;
-    oset.clear();
-    eset.clear();
-    while ((ret = poll(fds.get(), sz, (int)msec)) < 0 && ::interrupted(errno))
-	;
-    if (ret <= 0)
-	return ret == 0;
-    for (u = 0; u < sz; u++) {
-	if (fds[u].revents & POLLOUT)
-	    oset.set(fds[u].fd);
-	else if (fds[u].revents & (POLLERR | POLLHUP))
-	    eset.set(fds[u].fd);
-    }
-    return true;
+    return pollsets(*this, nullptr, &oset, eset, msec);
 #endif
 }
 
@@ -1222,27 +1190,9 @@ bool SocketSet::iopoll(SocketSet &iset, SocketSet &oset, SocketSet &eset,
     eset.sz = eset.fds->fd_count;
     return true;
 #else
-    int ret;
-    uint u;
-
-    for (u = 0; u < sz; u++)
+    for (uint u = 0; u < sz; u++)
 	fds[u].events = POLLIN | POLLOUT;
-    iset.clear();
-    oset.clear();
-    eset.clear();
-    while ((ret = poll(fds.get(), sz, (int)msec)) < 0 && ::interrupted(errno))
-	;
-    if (ret <= 0)
-	return ret == 0;
-    for (u = 0; u < sz; u++) {
-	if (fds[u].revents & POLLIN)
-	    iset.set(fds[u].fd);
-	if (fds[u].revents & POLLOUT)
-	    oset.set(fds[u].fd);
-	if (fds[u].revents & (POLLERR | POLLHUP))
-	    eset.set(fds[u].fd);
-    }
-    return true;
+    return pollsets(*this, &iset, &oset, eset, msec);
 #endif
 }
 
@@ -1265,7 +1215,6 @@ bool SocketSet::iopoll(const SocketSet &rset, SocketSet &iset,
     eset.sz = eset.fds->fd_count;
     return true;
 #else
-    int ret;
     SocketSet sset;
     bool ro = true;
     const bool hashed = (size_t)rset.sz * wset.sz > 256;
@@ -1301,27 +1250,33 @@ bool SocketSet::iopoll(const SocketSet &rset, SocketSet &iset,
 	    sset.fds[sset.size() - 1].events = POLLOUT;
 	}
     }
-    iset.clear();
-    oset.clear();
-    eset.clear();
-    const SocketSet &ps = ro ? rset : sset;
+    return pollsets(ro ? rset : sset, &iset, &oset, eset, msec);
+#endif
+}
 
-    while ((ret = poll(ps.fds.get(), ps.sz, (int)msec)) < 0 &&
-	::interrupted(errno))
-	;
-    if (ret <= 0)
+#ifndef _WIN32
+bool SocketSet::pollsets(const SocketSet &ps, SocketSet *iset,
+    SocketSet *oset, SocketSet &eset, uint msec) {
+    int ret;
+
+    if (iset)
+	iset->clear();
+    if (oset)
+	oset->clear();
+    eset.clear();
+    if ((ret = pollfds(ps.fds.get(), ps.sz, msec)) <= 0)
 	return ret == 0;
-    for (u = 0; u < ps.sz; u++) {
+    for (uint u = 0; u < ps.sz; u++) {
 	const pollfd &pfd = ps.fds[u];
 
-	if (pfd.revents & POLLIN)
-	    iset.set(pfd.fd);
-	if (pfd.revents & POLLOUT)
-	    oset.set(pfd.fd);
+	if (iset && (pfd.revents & POLLIN))
+	    iset->set(pfd.fd);
+	if (oset && (pfd.revents & POLLOUT))
+	    oset->set(pfd.fd);
 	if (pfd.revents & (POLLERR | POLLHUP))
 	    eset.set(pfd.fd);
     }
     return true;
-#endif
 }
+#endif
 

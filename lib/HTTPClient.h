@@ -176,8 +176,6 @@ protected:
     // host:port of a CONNECT target
     static string authority(const tstring &host, uint port);
     static string authority(const Sockaddr &sa);
-    // http://host/path for a request through a proxy; "*" stays as is
-    static tstring absuri(string_view host, const tchar *path);
     static Method classify(tstring_view op);
     static string connectreq(string_view authority, const HTTPProxy &p);
     static string hosthdr(const Sockaddr &sa);
@@ -186,6 +184,9 @@ protected:
     static tstring hostname(const URL &url);
     // server_address label: requested DNS name, else the IP
     static string metrichost(const Sockaddr &sa);
+    // http://host/path in abs, or "*", for a request through proxy p
+    const tchar *proxypath(tstring &abs, const HTTPProxy &p, string_view host,
+	const tchar *path);
     static void timingkey(tstring &out, string_view verb, tstring_view id);
 
     // result capacity for need bytes + NUL: exact when the length is known
@@ -215,7 +216,6 @@ private:
     static Body framing(const HTTPHeaders &hdrs, uint sts, bool head,
 	bool http11, bool &keep, ulong &len);
     static bool hashost(tstring_view hdrs);
-    static bool parsenum(string_view s, ulong &n, bool hex);
     static bool parsestatus(string_view str, uint &code, bool &http11);
     template<typename V>
     static void writeheader(tbufferstream &out, bool &bad, tstring_view hdr,
@@ -418,8 +418,6 @@ private:
     Step receive(bool head, bool &keep);
     void sendfail(void);
     void setpeer(const Sockaddr &sa);
-    // path, or its absolute form through a proxy with abs as storage
-    const tchar *target(tstring &abs, const tchar *path);
     // begin: after any connect, for dtiming; start: for metrics
     void timed(timing_t begin, timing_t start, ullong reqsz);
     bool transmit(string_view hdr, const void *data, ulong datasz,
@@ -661,7 +659,8 @@ private:
 	noresend = false);
     void connect(void);
     void connected(void);
-    void dialfail(const tchar *cmd, int e, const tstring &why);
+    // why defaults to e's text
+    void dialfail(const tchar *cmd, int e, const tstring &why = {});
     void down(int err, Down how);
     void drain(void);
     void enqueue(Request &r);
@@ -721,13 +720,9 @@ bool hastoken(const A &l, const B &t) {
 
     while (!list.empty()) {
 	size_t pos = list.find(',');
-	auto v = list.substr(0, pos);
-	using C = decltype(list)::value_type;
-	static constexpr C ws[] = { ' ', '\t', 0 };
+	const auto v = trim(list.substr(0, pos));
 
 	list = pos == list.npos ? decltype(list)() : list.substr(pos + 1);
-	v.remove_prefix(min(v.find_first_not_of(ws), v.size()));
-	v = v.substr(0, v.find_last_not_of(ws) + 1);
 	if (stringieq(v, token))
 	    return true;
     }

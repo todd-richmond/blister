@@ -223,9 +223,7 @@ public:
 protected:
     // dir resolves relative #include paths
     bool load(tistream &is, const tchar *prestr, bool append, ulong sz,
-	tstring_view dir);
-    bool load(tistream &is, const tchar *prestr, bool append, ulong sz,
-	tstring_view dir, bool unscoped);
+	tstring_view dir, bool unscoped = false);
     static tstring_view dirname(tstring_view path) {
 	auto pos = path.find_last_of(T("/\\"));
 

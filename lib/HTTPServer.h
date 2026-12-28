@@ -80,7 +80,6 @@ protected:
     using DispatchObj::error;
     void error(uint sts, bool close = false);
     void error(uint sts, const char *errstr, bool close = false);
-    void keepalive(void);
     void reply(const char *data, ulong len);
     void reply(int fd, ulong sz);
     void reply(string_view sv = {}) { reply(sv.data(), (ulong)sv.size()); }
@@ -147,8 +146,8 @@ private:
     static bool readfull(int fd, char *buf, size_t len);
     static string_view resource(string_view p);
     void scan(char *buf, ulong len, bool append = false);
+    template<class F> static bool splitargs(char *buf, const F &f);
     static string_view statusmsg(uint sts);
-    static size_t unescape(char *s, bool plus = true);
     void unmap(void);
     DSP_DECLARE(HTTPServerSocket, parse);
     DSP_DECLARE(HTTPServerSocket, readhdrs);

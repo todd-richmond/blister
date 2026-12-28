@@ -255,9 +255,11 @@ template<Codec C> static inline void encode24(const uchar *in,
 #endif
 
 // Encode into out which must have room for the result: UU and XX lines are
-// prefixed with a length character, wrap adds a CRLF after every 45 input bytes
+// prefixed with a length character, wrap adds a CRLF after every line
 template<Codec C> static size_t encode(const uchar *in, size_t len, char *out,
     bool wrap) {
+    // 76 character MIME lines; uuencode and xxencode lines hold 45 bytes
+    constexpr size_t line = C == B64 ? 57 : 45;
     const auto &tab = C == UU ? uupairs : C == XX ? xxpairs : b64pairs;
     const char *start = out;
     const char pad = C == B64 ? '=' : codecchar<C>(0);
@@ -268,35 +270,41 @@ template<Codec C> static size_t encode(const uchar *in, size_t len, char *out,
 	for (; len >= 28; in += 24, out += 32, len -= 24)
 	    encode24<C>(in, out);
     } else {
-	// each 45 byte line is two overlapping 24 byte blocks
-	for (; len >= 49; in += 45, len -= 45) {
+	// 24 byte blocks, the last overlapping the previous
+	for (; len >= line + 4; in += line, len -= line) {
 	    if (C != B64)
-		*out++ = codecchar<C>(45);
-	    encode24<C>(in, out);
-	    encode24<C>(in + 21, out + 28);
-	    out += 60;
+		*out++ = codecchar<C>(line);
+	    for (size_t i = 0; i + 24 <= line; i += 24)
+		encode24<C>(in + i, out + i / 3 * 4);
+	    encode24<C>(in + line - 24, out + (line - 24) / 3 * 4);
+	    out += line / 3 * 4;
 	    *out++ = '\r';
 	    *out++ = '\n';
 	}
     }
 #endif
     while (len) {
-	size_t n = wrap ? min(len, (size_t)45) : len;
+	size_t n = wrap ? min(len, line) : len;
 
 	len -= n;
 	if (C != B64)
 	    *out++ = codecchar<C>((uint)n);
 	for (; n >= 3; n -= 3, in += 3, out += 4) {
 	    uint v = (uint)in[0] << 16 | (uint)in[1] << 8 | in[2];
+	    const Pair &a = tab[v >> 12], &b = tab[v & 4095];
 
-	    memcpy(out, &tab[v >> 12], 2);
-	    memcpy(out + 2, &tab[v & 4095], 2);
+	    // byte stores merge; a fortified memcpy here is a libc call
+	    out[0] = a.c[0];
+	    out[1] = a.c[1];
+	    out[2] = b.c[0];
+	    out[3] = b.c[1];
 	}
 	if (n) {
 	    uint v = (uint)in[0] << 16 | (n == 2 ? (uint)in[1] << 8 : 0);
 
 	    in += n;
-	    memcpy(out, &tab[v >> 12], 2);
+	    out[0] = tab[v >> 12].c[0];
+	    out[1] = tab[v >> 12].c[1];
 	    out[2] = n == 2 ? tab[v & 4095].c[0] : pad;
 	    out[3] = pad;
 	    out += 4;
@@ -309,13 +317,44 @@ template<Codec C> static size_t encode(const uchar *in, size_t len, char *out,
     return (size_t)(out - start);
 }
 
-#ifdef __AVX2__
-static constexpr ptrdiff_t b64block = 32;
+#if defined(__AVX2__) || defined(__aarch64__)
+static constexpr ptrdiff_t STAGESZ = 512;
 
-// 32 characters to 24 bytes, false if any is not a base64 character
-static inline bool decodeblock(const uchar *in, uchar *out) {
-    // the nibbles of a valid character share no bit in these tables, and the
-    // high nibble (adjusted for '/') selects the offset to its 6 bit value
+// shuffle indices gathering the bytes an 8 bit mask selects
+static constexpr array<uint64_t, 256> packidx = [] {
+    array<uint64_t, 256> t {};
+
+    for (uint m = 0; m < 256; ++m) {
+	uint n = 0;
+
+	for (uint b = 0; b < 8; ++b) {
+	    if (m >> b & 1)
+		t[m] |= (uint64_t)b << (8 * n++);
+	}
+    }
+    return t;
+}();
+#endif
+
+#ifdef __AVX2__
+typedef __m256i vec32;
+
+static inline vec32 load32(const void *p) {
+    return _mm256_loadu_si256((const __m256i *)p);
+}
+
+static inline void store32(void *p, vec32 v) {
+    _mm256_storeu_si256((__m256i *)p, v);
+}
+
+static inline uint eq32(vec32 v, char c) {
+    return (uint)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v,
+	_mm256_set1_epi8(c)));
+}
+
+// nonzero bytes where v is not a base64 character
+static inline __m256i b64bad(__m256i v) {
+    // the nibbles of a valid character share no bit in these tables
     const __m256i lutlo = _mm256_setr_epi8(0x15, 0x11, 0x11, 0x11, 0x11, 0x11,
 	0x11, 0x11, 0x11, 0x11, 0x13, 0x1a, 0x1b, 0x1b, 0x1b, 0x1a, 0x15, 0x11,
 	0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x13, 0x1a, 0x1b, 0x1b,
@@ -324,17 +363,34 @@ static inline bool decodeblock(const uchar *in, uchar *out) {
 	0x04, 0x08, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
 	0x01, 0x02, 0x04, 0x08, 0x04, 0x08, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
 	0x10, 0x10);
+    const __m256i m2f = _mm256_set1_epi8(0x2f);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi32(v, 4), m2f);
+
+    return _mm256_and_si256(_mm256_shuffle_epi8(lutlo, _mm256_and_si256(v,
+	m2f)), _mm256_shuffle_epi8(luthi, hi));
+}
+
+static inline bool b64all(vec32 v) {
+    const __m256i bad = b64bad(v);
+
+    return _mm256_testz_si256(bad, bad);
+}
+
+// bit per base64 character in v
+static inline uint b64valid(vec32 v) {
+    return (uint)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b64bad(v),
+	_mm256_setzero_si256()));
+}
+
+// 32 base64 characters to 24 bytes
+static inline void b64decode32(vec32 v, uchar *out) {
+    // the high nibble (adjusted for '/') selects the offset to the 6 bit value
     const __m256i roll = _mm256_setr_epi8(0, 16, 19, 4, -65, -65, -71, -71, 0,
 	0, 0, 0, 0, 0, 0, 0, 0, 16, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0,
 	0, 0);
     const __m256i m2f = _mm256_set1_epi8(0x2f);
-    __m256i v = _mm256_loadu_si256((const __m256i *)in);
-    __m256i hi = _mm256_and_si256(_mm256_srli_epi32(v, 4), m2f);
-    __m256i bad = _mm256_and_si256(_mm256_shuffle_epi8(lutlo,
-	_mm256_and_si256(v, m2f)), _mm256_shuffle_epi8(luthi, hi));
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi32(v, 4), m2f);
 
-    if (!_mm256_testz_si256(bad, bad))
-	return false;
     v = _mm256_add_epi8(v, _mm256_shuffle_epi8(roll, _mm256_add_epi8(
 	_mm256_cmpeq_epi8(v, m2f), hi)));
     v = _mm256_maddubs_epi16(v, _mm256_set1_epi32(0x01400140));
@@ -346,33 +402,131 @@ static inline bool decodeblock(const uchar *in, uchar *out) {
 	-1));
     _mm_storeu_si128((__m128i *)out, _mm256_castsi256_si128(v));
     _mm_storel_epi64((__m128i *)(out + 16), _mm256_extracti128_si256(v, 1));
-    return true;
 }
 
-// 76 characters to 57 bytes in three blocks, the last two overlapping
-static inline bool decodeline(const uchar *in, uchar *out) {
-    return decodeblock(in, out) && decodeblock(in + 32, out + 24) &&
-	decodeblock(in + 44, out + 33);
+// 4 bit values of the hex digits in v, ok where valid
+static inline __m256i hexval(__m256i v, __m256i &ok) {
+    const __m256i d = _mm256_sub_epi8(v, _mm256_set1_epi8('0'));
+    const __m256i l = _mm256_sub_epi8(_mm256_or_si256(v, _mm256_set1_epi8(
+	0x20)), _mm256_set1_epi8('a'));
+    const __m256i dig = _mm256_cmpeq_epi8(_mm256_min_epu8(d,
+	_mm256_set1_epi8(9)), d);
+
+    ok = _mm256_or_si256(dig, _mm256_cmpeq_epi8(_mm256_min_epu8(l,
+	_mm256_set1_epi8(5)), l));
+    return _mm256_and_si256(_mm256_blendv_epi8(_mm256_add_epi8(l,
+	_mm256_set1_epi8(10)), d, dig), _mm256_set1_epi8(15));
+}
+
+// bit per '=', CR or LF
+static inline uint qpspecial(vec32 v) {
+    return (uint)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v,
+	_mm256_set1_epi8('=')), _mm256_or_si256(_mm256_cmpeq_epi8(v,
+	_mm256_set1_epi8('\r')), _mm256_cmpeq_epi8(v, _mm256_set1_epi8(
+	'\n')))));
+}
+
+// bit per character needing no quoted-printable encoding
+static inline uint qpplain32(vec32 v) {
+    const __m256i ok = _mm256_andnot_si256(_mm256_cmpeq_epi8(v,
+	_mm256_set1_epi8('=')), _mm256_and_si256(_mm256_cmpgt_epi8(v,
+	_mm256_set1_epi8(31)), _mm256_cmpgt_epi8(_mm256_set1_epi8(127), v)));
+
+    return (uint)_mm256_movemask_epi8(_mm256_or_si256(ok, _mm256_cmpeq_epi8(v,
+	_mm256_set1_epi8('\t'))));
+}
+
+// v at p with each '=' replaced by the byte its next two characters encode;
+// stop has a bit per line break or '=' not followed by two hex digits
+static inline vec32 qpdecode32(const uchar *p, vec32 v, uint &eq,
+    uint &stop) {
+    const __m256i e = _mm256_cmpeq_epi8(v, _mm256_set1_epi8('='));
+    __m256i ok1, ok2;
+    const __m256i hi = hexval(load32(p + 1), ok1);
+    const __m256i lo = hexval(load32(p + 2), ok2);
+
+    eq = (uint)_mm256_movemask_epi8(e);
+    stop = (uint)_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(
+	_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\r')), _mm256_cmpeq_epi8(v,
+	_mm256_set1_epi8('\n'))), _mm256_andnot_si256(_mm256_and_si256(ok1,
+	ok2), e)));
+    return _mm256_blendv_epi8(v, _mm256_or_si256(_mm256_slli_epi16(hi, 4),
+	lo), e);
+}
+
+// append the bytes of x selected by m to out, writing up to 8 bytes past them
+static inline uchar *pack16(__m128i x, uint m, uchar *out) {
+    const uint lo = m & 0xff, hi = m >> 8 & 0xff;
+
+    x = _mm_shuffle_epi8(x, _mm_set_epi64x((long long)(packidx[hi] +
+	0x0808080808080808ULL), (long long)packidx[lo]));
+    _mm_storel_epi64((__m128i *)out, x);
+    out += popcount(lo);
+    _mm_storel_epi64((__m128i *)out, _mm_unpackhi_epi64(x, x));
+    return out + popcount(hi);
+}
+
+static inline uchar *pack32(vec32 v, uint m, uchar *out) {
+    return pack16(_mm256_extracti128_si256(v, 1), m >> 16, pack16(
+	_mm256_castsi256_si128(v), m & 0xffff, out));
 }
 #elif defined(__aarch64__)
-static constexpr ptrdiff_t b64block = 16;
+struct vec32 {
+    uint8x16_t l, h;
+};
 
-// 16 characters to 12 bytes, false if any is not a base64 character
-static inline bool decodeblock(const uchar *in, uchar *out) {
+static inline vec32 load32(const void *p) {
+    return { load16(p), load16((const uchar *)p + 16) };
+}
+
+static inline void store32(void *p, vec32 v) {
+    vst1q_u8((uint8_t *)p, v.l);
+    vst1q_u8((uint8_t *)p + 16, v.h);
+}
+
+// bit per byte of two comparison results
+static inline uint mask32(uint8x16_t l, uint8x16_t h) {
+    static constexpr uchar bit[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4,
+	8, 16, 32, 64, 128 };
+    const uint8x16_t b = vld1q_u8(bit);
+    uint8x16_t s = vpaddq_u8(vandq_u8(l, b), vandq_u8(h, b));
+
+    s = vpaddq_u8(s, s);
+    s = vpaddq_u8(s, s);
+    return vgetq_lane_u32(vreinterpretq_u32_u8(s), 0);
+}
+
+static inline uint eq32(vec32 v, char c) {
+    return mask32(vceqq_u8(v.l, vdupq_n_u8((uchar)c)), vceqq_u8(v.h,
+	vdupq_n_u8((uchar)c)));
+}
+
+// 6 bit values of base64 characters, 0xff for anything else
+static inline uint8x16_t b64six(uint8x16_t v) {
+    const uint8x16_t s = vqtbx4q_u8(vdupq_n_u8(0xff), vld1q_u8_x4(
+	b64values.data()), v);
+
+    return vqtbx4q_u8(s, vld1q_u8_x4(b64values.data() + 64), vsubq_u8(v,
+	vdupq_n_u8(64)));
+}
+
+static inline bool b64all(vec32 v) {
+    return vmaxvq_u8(vmaxq_u8(b64six(v.l), b64six(v.h))) <= 63;
+}
+
+// bit per base64 character in v
+static inline uint b64valid(vec32 v) {
+    const uint8x16_t m = vdupq_n_u8(63);
+
+    return mask32(vcleq_u8(b64six(v.l), m), vcleq_u8(b64six(v.h), m));
+}
+
+// 16 base64 characters to 12 bytes
+static inline void b64decode16(uint8x16_t v, uchar *out) {
     static constexpr uchar order[16] = { 2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13,
 	12, 255, 255, 255, 255 };
-    const uint8x16_t v = load16(in);
-    // values for characters 0-63 then 64-127, anything else stays 0xff
-    uint8x16_t s = vqtbx4q_u8(vdupq_n_u8(0xff), vld1q_u8_x4(b64values.data()),
-	v);
-
-    s = vqtbx4q_u8(s, vld1q_u8_x4(b64values.data() + 64), vsubq_u8(v,
-	vdupq_n_u8(64)));
-    if (vmaxvq_u8(s) > 63)
-	return false;
-
     // 6 bit pairs to 12 bits, then 12 bit pairs to 24
-    uint16x8_t h = vreinterpretq_u16_u8(s);
+    uint16x8_t h = vreinterpretq_u16_u8(b64six(v));
 
     h = vsraq_n_u16(vshlq_n_u16(vandq_u16(h, vdupq_n_u16(0xff)), 6), h, 8);
 
@@ -381,18 +535,110 @@ static inline bool decodeblock(const uchar *in, uchar *out) {
     q = vsraq_n_u32(vshlq_n_u32(vandq_u32(q, vdupq_n_u32(0xffff)), 12), q, 16);
 
     uint8x16_t r = vqtbl1q_u8(vreinterpretq_u8_u32(q), vld1q_u8(order));
-    uint32_t w = vgetq_lane_u32(vreinterpretq_u32_u8(r), 2);
 
+    // overlapping stores; a fortified memcpy would be a libc call
     vst1_u8(out, vget_low_u8(r));
-    memcpy(out + 8, &w, 4);
-    return true;
+    vst1_u8(out + 4, vget_low_u8(vextq_u8(r, r, 4)));
 }
 
-// 76 characters to 57 bytes in five blocks, the last overlapping the previous
-static inline bool decodeline(const uchar *in, uchar *out) {
-    return decodeblock(in, out) && decodeblock(in + 16, out + 12) &&
-	decodeblock(in + 32, out + 24) && decodeblock(in + 48, out + 36) &&
-	decodeblock(in + 60, out + 45);
+static inline void b64decode32(vec32 v, uchar *out) {
+    b64decode16(v.l, out);
+    b64decode16(v.h, out + 12);
+}
+
+// 4 bit values of the hex digits in v, ok where valid
+static inline uint8x16_t hexval(uint8x16_t v, uint8x16_t &ok) {
+    const uint8x16_t d = vsubq_u8(v, vdupq_n_u8('0'));
+    const uint8x16_t l = vsubq_u8(vorrq_u8(v, vdupq_n_u8(0x20)),
+	vdupq_n_u8('a'));
+    const uint8x16_t dig = vcltq_u8(d, vdupq_n_u8(10));
+
+    ok = vorrq_u8(dig, vcltq_u8(l, vdupq_n_u8(6)));
+    return vbslq_u8(dig, d, vaddq_u8(l, vdupq_n_u8(10)));
+}
+
+// bit per '=', CR or LF
+static inline uint qpspecial(vec32 v) {
+    const uint8x16_t eq = vdupq_n_u8('='), cr = vdupq_n_u8('\r');
+    const uint8x16_t lf = vdupq_n_u8('\n');
+
+    return mask32(vorrq_u8(vorrq_u8(vceqq_u8(v.l, eq), vceqq_u8(v.l, cr)),
+	vceqq_u8(v.l, lf)), vorrq_u8(vorrq_u8(vceqq_u8(v.h, eq), vceqq_u8(v.h,
+	cr)), vceqq_u8(v.h, lf)));
+}
+
+static inline uint8x16_t qpplain16(uint8x16_t v) {
+    return vorrq_u8(vbicq_u8(vandq_u8(vcgeq_u8(v, vdupq_n_u8(32)), vcltq_u8(v,
+	vdupq_n_u8(127))), vceqq_u8(v, vdupq_n_u8('='))), vceqq_u8(v,
+	vdupq_n_u8('\t')));
+}
+
+// bit per character needing no quoted-printable encoding
+static inline uint qpplain32(vec32 v) {
+    return mask32(qpplain16(v.l), qpplain16(v.h));
+}
+
+static inline uint8x16_t qpdecode16(const uchar *p, uint8x16_t v,
+    uint8x16_t &eq, uint8x16_t &stop) {
+    uint8x16_t ok1, ok2;
+    const uint8x16_t hi = hexval(load16(p + 1), ok1);
+    const uint8x16_t lo = hexval(load16(p + 2), ok2);
+
+    eq = vceqq_u8(v, vdupq_n_u8('='));
+    stop = vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8('\r')), vceqq_u8(v,
+	vdupq_n_u8('\n'))), vbicq_u8(eq, vandq_u8(ok1, ok2)));
+    return vbslq_u8(eq, vsliq_n_u8(lo, hi, 4), v);
+}
+
+// v at p with each '=' replaced by the byte its next two characters encode;
+// stop has a bit per line break or '=' not followed by two hex digits
+static inline vec32 qpdecode32(const uchar *p, vec32 v, uint &eq,
+    uint &stop) {
+    uint8x16_t e0, e1, s0, s1;
+    const vec32 d = { qpdecode16(p, v.l, e0, s0), qpdecode16(p + 16, v.h,
+	e1, s1) };
+
+    eq = mask32(e0, e1);
+    stop = mask32(s0, s1);
+    return d;
+}
+
+// append the bytes of x selected by m to out, writing up to 8 bytes past them
+static inline uchar *pack16(uint8x16_t x, uint m, uchar *out) {
+    const uint lo = m & 0xff, hi = m >> 8 & 0xff;
+
+    vst1_u8(out, vqtbl1_u8(x, vcreate_u8(packidx[lo])));
+    out += popcount(lo);
+    vst1_u8(out, vqtbl1_u8(x, vcreate_u8(packidx[hi] +
+	0x0808080808080808ULL)));
+    return out + popcount(hi);
+}
+
+static inline uchar *pack32(vec32 v, uint m, uchar *out) {
+    return pack16(v.h, m >> 16, pack16(v.l, m & 0xffff, out));
+}
+#endif
+
+#if defined(__AVX2__) || defined(__aarch64__)
+// len >= 32 characters, a multiple of 4, to bytes; false if any is invalid
+static inline bool b64line(const uchar *in, uchar *out, size_t len) {
+    vec32 v;
+    size_t i = 0;
+
+    for (; i + 32 <= len; i += 32) {
+	v = load32(in + i);
+	if (!b64all(v))
+	    return false;
+	b64decode32(v, out + i / 4 * 3);
+    }
+    if (i == len)
+	return true;
+    // the rest overlaps the previous block
+    v = load32(in + len - 32);
+    if (!b64all(v))
+	return false;
+    b64decode32(v, out + (len - 32) / 4 * 3);
+    return true;
 }
 #endif
 
@@ -402,21 +648,109 @@ bool base64decode(const char *in, size_t sz, void *&out, size_t &outsz) {
     uchar *o = new uchar[sz * 3 / 4 + 8];
     const uchar *start = o;
     uint acc = 0, bits = 0;
+    auto put = [&](uint v) {
+	acc = acc << 6 | v;
+	if ((bits += 6) == 24) {
+	    o[0] = (uchar)(acc >> 16);
+	    o[1] = (uchar)(acc >> 8);
+	    o[2] = (uchar)acc;
+	    o += 3;
+	    acc = bits = 0;
+	}
+    };
 
     out = o;
     for (;;) {
 	if (!bits) {
 #if defined(__AVX2__) || defined(__aarch64__)
-	    // MIME lines are 76 characters plus CRLF
-	    while (end - p >= 78 && p[76] == '\r' && p[77] == '\n' &&
-		decodeline(p, o)) {
-		p += 78;
-		o += 57;
+	    // valid characters around whitespace and junk are packed into
+	    // stage, as in simdutf, until a '=' needs the scalar rules. Stage
+	    // decodes in batches so its loads don't wait on the packing stores
+	    alignas(32) uchar stage[STAGESZ + 64];
+	    uchar *sp = stage;
+	    const uchar *line = p;		// after the last line break
+	    auto drain = [&] {
+		const uchar *q = stage;
+
+		for (; sp - q >= 32; q += 32, o += 24)
+		    b64decode32(load32(q), o);
+		store32(stage, load32(q));
+		sp = stage + (sp - q);
+	    };
+
+	    while (end - p >= 32) {
+		if (sp == stage) {
+		    vec32 v;
+
+		    while (end - p >= 32 && b64all(v = load32(p))) {
+			b64decode32(v, o);
+			p += 32;
+			o += 24;
+		    }
+		    if (end - p < 32)
+			break;
+		}
+
+		const vec32 v = load32(p);
+		const uint ok = b64valid(v);
+
+		if (ok == ~0U) {
+		    store32(sp, v);
+		    sp += 32;
+		} else if (eq32(v, '=')) {
+		    break;
+		} else if (const uint n = (uint)countr_one(ok); sp == stage &&
+		    !(n & 3)) {
+		    // whole groups before a line break: decode them and skip
+		    // the break, leaving later bytes junk for the next block
+		    const uchar *brk = p + n;
+		    const uint skip = ok >> n ? (uint)countr_zero(ok >> n) :
+			32 - n;
+
+		    if (n) {
+			b64decode32(v, o);
+			o += (size_t)n / 4 * 3;
+		    }
+		    const size_t len = (size_t)(brk - line);
+		    const bool eol = (skip == 1 && *brk == '\n') || (skip ==
+			2 && brk[0] == '\r' && brk[1] == '\n');
+
+		    // lines like the last one advance by a constant instead of
+		    // waiting for each block's classification
+		    auto lines = [&](auto ll, auto el) {
+			while ((size_t)(end - p) > ll + el && p[ll + el -
+			    1] == '\n' && (el == 1 || p[ll] == '\r') &&
+			    b64line(p, o, ll)) {
+			    p += ll + el;
+			    o += ll / 4 * 3;
+			}
+		    };
+		    using L76 = integral_constant<size_t, 76>;
+
+		    p = brk + skip;
+		    // RFC 2045 MIME lines are inlined for constant offsets
+		    if (eol && len >= 32 && !(len & 3)) {
+			if (len == 76 && skip == 2)
+			    lines(L76{}, integral_constant<size_t, 2>{});
+			else if (len == 76)
+			    lines(L76{}, integral_constant<size_t, 1>{});
+			else
+			    lines(len, (size_t)skip);
+		    }
+		    line = p;
+		    continue;
+		} else {
+		    sp = pack32(v, ok, sp);
+		}
+		p += 32;
+		if (sp - stage >= STAGESZ)
+		    drain();
 	    }
-	    while (end - p >= b64block && decodeblock(p, o)) {
-		p += b64block;
-		o += b64block / 4 * 3;
-	    }
+	    drain();
+	    for (const uchar *q = stage; q < sp; ++q)
+		put(b64values[*q]);
+	}
+	if (!bits) {
 #endif
 	    // whole groups of valid characters
 	    while (end - p >= 4) {
@@ -438,20 +772,12 @@ bool base64decode(const char *in, size_t sz, void *&out, size_t &outsz) {
 
 	uint v = b64values[*p++];
 
-	if (v > 63) {
-	    // skip anything invalid like whitespace until the pad
-	    if (p[-1] == '=')
-		break;
-	    continue;
-	}
-	acc = acc << 6 | v;
-	if ((bits += 6) == 24) {
-	    o[0] = (uchar)(acc >> 16);
-	    o[1] = (uchar)(acc >> 8);
-	    o[2] = (uchar)acc;
-	    o += 3;
-	    acc = bits = 0;
-	}
+	if (v <= 63)
+	    put(v);
+	// skip anything invalid like whitespace; only a pad that ends a group
+	// ends the data, so a stray '=' is ignored
+	else if (p[-1] == '=' && bits >= 12)
+	    break;
     }
     // 12 bits is one byte and 18 bits is two bytes
     if (bits >= 12) {
@@ -468,7 +794,7 @@ bool base64decode(const char *in, size_t sz, void *&out, size_t &outsz) {
 }
 
 void base64encode(const void *in, size_t len, char *&out, size_t &outsz) {
-    out = new char[(len + 2) / 3 * 4 + (len + 44) / 45 * 2 + 1];
+    out = new char[(len + 2) / 3 * 4 + (len + 56) / 57 * 2 + 1];
     outsz = encode<B64>((const uchar *)in, len, out, true);
     out[outsz] = '\0';
 }
@@ -497,39 +823,67 @@ bool qpdecode(const char *in, size_t sz, void *&out, size_t &outsz) {
 
     out = o;
     while (p < end) {
-	// copy characters that need no decoding
-	size_t n = 0, avail = (size_t)(end - p);
+#if defined(__AVX2__) || defined(__aarch64__)
+	// plain characters and valid escapes, staying here across common breaks
+	while (end - p >= 34) {
+	    uint eq, stop;
+	    vec32 v = load32(p);
+	    const uint special = qpspecial(v);
 
-#ifdef __AVX2__
-	for (; n + 32 <= avail; n += 32) {
-	    __m256i v = _mm256_loadu_si256((const __m256i *)(p + n));
-	    uint m = (uint)_mm256_movemask_epi8(_mm256_or_si256(
-		_mm256_cmpeq_epi8(v, _mm256_set1_epi8('=')), _mm256_or_si256(
-		_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\r')),
-		_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\n')))));
+	    // a constant advance doesn't wait for the block's classification
+	    if (!special) {
+		store32(o, v);
+		p += 32;
+		o += 32;
+		continue;
+	    } else if (const uint n = (uint)countr_zero(special); p[n] !=
+		'=') {
+		store32(o, v);
+		p += n;
+		o += n;
+	    } else {
+		v = qpdecode32(p, v, eq, stop);
 
-	    _mm256_storeu_si256((__m256i *)(o + n), v);
-	    if (m) {
-		// the loop below stops at this character
-		n += (size_t)countr_zero(m);
-		break;
+		const uint before = ~stop & (stop - 1);
+		const uint esc = eq & before;
+		const uint len = (uint)countr_zero(stop);
+
+		if (!esc) {
+		    store32(o, v);
+		    o += len;
+		    p += len;
+		} else {
+		    // an escape in the last 2 bytes continues in the next block
+		    const uint used = before & ~(esc << 1 | esc << 2);
+		    const uchar *q = o;
+
+		    o = pack32(v, used, o);
+		    keep = q + popcount(used & ((2U << (31 -
+			countl_zero(esc))) - 1));
+		    p += len + (stop ? 0 : esc >> 30);
+		}
+		if (!stop)
+		    continue;
 	    }
-	}
-#elif defined(__aarch64__)
-	for (; n + 16 <= avail; n += 16) {
-	    uint8x16_t v = load16(p + n);
-	    uint64_t m = nibmask(vorrq_u8(vceqq_u8(v, vdupq_n_u8('=')),
-		vorrq_u8(vceqq_u8(v, vdupq_n_u8('\r')), vceqq_u8(v,
-		vdupq_n_u8('\n')))));
-
-	    vst1q_u8(o + n, v);
-	    if (m) {
-		// the loop below stops at this character
-		n += (size_t)countr_zero(m) / 4;
+	    if (*p == '=' && (p[1] == '\n' || (p[1] == '\r' && p[2] ==
+		'\n'))) {
+		p += p[1] == '\n' ? 2 : 3;
+		keep = o;
+	    } else if (const uint brk = *p == '\n' ? 1 : *p == '\r' && p[1] ==
+		'\n' ? 2 : 0; brk && (o == keep || (o[-1] != ' ' && o[-1] !=
+		'\t'))) {
+		o[0] = p[0];
+		o[1] = p[1];
+		o += brk;
+		p += brk;
+	    } else {
 		break;
 	    }
 	}
 #endif
+	// copy characters that need no decoding
+	size_t n = 0, avail = (size_t)(end - p);
+
 	for (; n < avail && p[n] != '=' && p[n] != '\r' && p[n] != '\n'; ++n)
 	    o[n] = p[n];
 	p += n;
@@ -561,7 +915,9 @@ bool qpdecode(const char *in, size_t sz, void *&out, size_t &outsz) {
 		p = q + 1 < end ? q + 2 : q + 1;
 	    } else {
 		*o++ = '=';
+		continue;
 	    }
+	    keep = o;		// whitespace before a soft break is content
 	} else if (c == '\n' || (p < end && *p == '\n')) {
 	    // hard line break
 	    while (o > keep && (o[-1] == ' ' || o[-1] == '\t'))
@@ -594,63 +950,58 @@ static constexpr array<bool, 256> qpplain = [] {
 // RFC 2045 quoted-printable: CRLF or LF breaks, lines of at most 76 chars;
 // a bare CR and whitespace that would end a line are encoded
 void qpencode(const void *in, size_t len, char *&out, size_t &outsz) {
-    static constexpr char hex[] = "0123456789ABCDEF";
+    static constexpr auto hex = [] {
+	constexpr char digit[] = "0123456789ABCDEF";
+	array<array<char, 2>, 256> t {};
+
+	for (uint i = 0; i < 256; ++i)
+	    t[i] = { digit[i >> 4], digit[i & 15] };
+	return t;
+    }();
     const uchar *p = (const uchar *)in;
     const uchar *end = p + len;
     char *o = out = new char[len * 3 + len / 8 + 8];
     size_t col = 0;
 
     while (p < end) {
-	uchar c = *p;
+	const uchar c = *p;
 
 	if (c == '\n' || (c == '\r' && end - p > 1 && p[1] == '\n')) {
 	    p += c == '\r' ? 2 : 1;
-	    *o++ = '\r';
-	    *o++ = '\n';
+	    o[0] = '\r';
+	    o[1] = '\n';
+	    o += 2;
 	    col = 0;
 	    continue;
 	}
 	if (col == 75) {
-	    memcpy(o, "=\r\n", 3);
+	    o[0] = '=';		// fortified memcpy is a libc call
+	    o[1] = '\r';
+	    o[2] = '\n';
 	    o += 3;
 	    col = 0;
 	}
 
 	// run of characters that need no encoding and fit on the line
-	size_t n = 0, avail = min((size_t)(end - p), 75 - col);
+	const size_t avail = min((size_t)(end - p), 75 - col);
+	size_t n = 0;
 
-#ifdef __AVX2__
-	for (; n + 32 <= avail; n += 32) {
-	    __m256i v = _mm256_loadu_si256((const __m256i *)(p + n));
-	    __m256i ok = _mm256_andnot_si256(_mm256_cmpeq_epi8(v,
-		_mm256_set1_epi8('=')), _mm256_and_si256(_mm256_cmpgt_epi8(v,
-		_mm256_set1_epi8(31)), _mm256_cmpgt_epi8(_mm256_set1_epi8(127),
-		v)));
-	    uint m;
+#if defined(__AVX2__) || defined(__aarch64__)
+	// whole blocks, clamped to the line, so the scalar loop only sees the
+	// end of the input. A constant advance doesn't wait for the mask
+	while (end - p - (ptrdiff_t)n >= 32) {
+	    const vec32 v = load32(p + n);
+	    const uint m = qpplain32(v);
 
-	    _mm256_storeu_si256((__m256i *)(o + n), v);
-	    ok = _mm256_or_si256(ok, _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\t')));
-	    m = (uint)_mm256_movemask_epi8(ok);
-	    if (m != ~0U) {
-		// the table loop below stops at this character
-		n += (size_t)countr_zero(~m);
-		break;
+	    store32(o + n, v);
+	    if (m == ~0U) {
+		if ((n += 32) < avail)
+		    continue;
+	    } else {
+		n += (size_t)countr_one(m);
 	    }
-	}
-#elif defined(__aarch64__)
-	for (; n + 16 <= avail; n += 16) {
-	    uint8x16_t v = load16(p + n);
-	    uint8x16_t ok = vorrq_u8(vbicq_u8(vandq_u8(vcgeq_u8(v,
-		vdupq_n_u8(32)), vcltq_u8(v, vdupq_n_u8(127))), vceqq_u8(v,
-		vdupq_n_u8('='))), vceqq_u8(v, vdupq_n_u8('\t')));
-	    uint64_t m = nibmask(ok);
-
-	    vst1q_u8((uint8_t *)o + n, v);
-	    if (m != ~0ULL) {
-		// the table loop below stops at this character
-		n += (size_t)countr_zero(~m) / 4;
-		break;
-	    }
+	    n = min(n, avail);
+	    break;
 	}
 #endif
 	WARN_PUSH_DISABLE(6386)
@@ -667,17 +1018,23 @@ void qpencode(const void *in, size_t len, char *&out, size_t &outsz) {
 	    col += n;
 	    continue;
 	}
-	if (col > 72) {
-	    memcpy(o, "=\r\n", 3);
+	// a whitespace before a break, then any run needing no other handling
+	do {
+	    const auto &e = hex[*p++];
+
+	    if (col > 72) {
+		o[0] = '=';
+		o[1] = '\r';
+		o[2] = '\n';
+		o += 3;
+		col = 0;
+	    }
+	    o[0] = '=';
+	    o[1] = e[0];
+	    o[2] = e[1];
 	    o += 3;
-	    col = 0;
-	}
-	o[0] = '=';
-	o[1] = hex[c >> 4];
-	o[2] = hex[c & 15];
-	o += 3;
-	col += 3;
-	++p;
+	    col += 3;
+	} while (p < end && !qpplain[*p] && *p != '\r' && *p != '\n');
     }
     outsz = (size_t)(o - out);
     *o = '\0';
@@ -813,10 +1170,9 @@ template<Codec C> static bool filedecode(const char *in, size_t sz,
 		    12), q, 16);
 
 		uint8x16_t r = vqtbl1q_u8(vreinterpretq_u8_u32(q), tbl);
-		uint32_t w = vgetq_lane_u32(vreinterpretq_u32_u8(r), 2);
 
 		vst1_u8(o + b, vget_low_u8(r));
-		memcpy(o + b + 8, &w, 4);
+		vst1_u8(o + b + 4, vget_low_u8(vextq_u8(r, r, 4)));
 	    }
 	    p += 60;
 	    o += 45;
@@ -870,7 +1226,8 @@ template<Codec C> static void fileencode(const tchar *file, const void *in,
 
     out = new char[sizeof (begin) + filestr.size() + 2 + (len + 2) / 3 * 4 +
 	(len + 44) / 45 * 3 + 1 + sizeof (end) + 32];
-    memcpy(out, begin, sizeof (begin) - 1);
+    // copy_n inlines constant sizes that a fortified memcpy would call
+    copy_n(begin, sizeof (begin) - 1, out);
     outsz = sizeof (begin) - 1;
     memcpy(out + outsz, filestr.data(), filestr.size());
     outsz += filestr.size();
@@ -878,7 +1235,7 @@ template<Codec C> static void fileencode(const tchar *file, const void *in,
     out[outsz++] = '\n';
     outsz += encode<C>((const uchar *)in, len, out + outsz, true);
     out[outsz++] = codecchar<C>(0);
-    memcpy(out + outsz, end, sizeof (end));
+    copy_n(end, sizeof (end), out + outsz);
     outsz += sizeof (end) - 1;
 }
 
@@ -2472,8 +2829,7 @@ void AsyncSMTPClient::connected(void) {
 }
 
 bool AsyncSMTPClient::ehlo(const tchar *domain, DispatchCallback cb) {
-    helohost = domain ? domain : Sockaddr::hostname();
-    return send(T("EHLO"), helohost.c_str(), 250, Phase::Ehlo, cb);
+    return greeting(T("EHLO"), domain, Phase::Ehlo, cb);
 }
 
 bool AsyncSMTPClient::enddata(DispatchCallback cb) {
@@ -2497,14 +2853,18 @@ void AsyncSMTPClient::greet(void) {
     check(false);
 }
 
-bool AsyncSMTPClient::helo(const tchar *domain, DispatchCallback cb) {
+bool AsyncSMTPClient::greeting(tstring_view c, const tchar *domain, Phase p,
+    DispatchCallback cb) {
     helohost = domain ? domain : Sockaddr::hostname();
-    return send(T("HELO"), helohost.c_str(), 250, Phase::Helo, cb);
+    return send(c, helohost.c_str(), 250, p, cb);
+}
+
+bool AsyncSMTPClient::helo(const tchar *domain, DispatchCallback cb) {
+    return greeting(T("HELO"), domain, Phase::Helo, cb);
 }
 
 bool AsyncSMTPClient::lhlo(const tchar *domain, DispatchCallback cb) {
-    helohost = domain ? domain : Sockaddr::hostname();
-    return send(T("LHLO"), helohost.c_str(), 250, Phase::Lhlo, cb);
+    return greeting(T("LHLO"), domain, Phase::Lhlo, cb);
 }
 
 bool AsyncSMTPClient::mx(const tchar *domain, DispatchCallback cb, ushort port,

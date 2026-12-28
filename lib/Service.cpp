@@ -33,8 +33,6 @@
 #define DWORD_MULTIPLE(x) ((((x) + sizeof (DWORD) - 1 ) / sizeof (DWORD)) * \
     sizeof (DWORD))
 #define SERVICE_PREFIX T("service_")
-#elif defined(__linux__)
-extern "C" DLL_LOCAL int pidmem(pid_t pid, struct pidstat *psbuf);
 #endif
 
 static constexpr uint STATUS_LOOPS = 400;
@@ -1571,15 +1569,14 @@ void Daemon::configfile(int argc, const tchar * const *argv) {
 	    break;
 	}
     }
-    if (cfgfile.empty()) {
-	cfgfile = installdir + T("/etc/") + name + T(".cfg");
-	if (taccess(cfgfile.c_str(), R_OK)) {
-	    cfgfile = installdir + T("/") + name + T(".cfg");
-	    if (taccess(cfgfile.c_str(), R_OK)) {
-		cfgfile = name + T(".cfg");
-		if (taccess(cfgfile.c_str(), R_OK))
-		    cfgfile.erase();
-	    }
+    if (!cfgfile.empty())
+	return;
+    for (tstring f : { installdir + T("/etc/"), installdir + T("/"),
+	tstring() }) {
+	f += name + T(".cfg");
+	if (!taccess(f.c_str(), R_OK)) {
+	    cfgfile = std::move(f);
+	    break;
 	}
     }
 }
@@ -1660,8 +1657,7 @@ int Daemon::onStart(int argc, const tchar * const *argv) {
     if (uidname.empty()) {
 	uid = (uid_t)-1;
     } else {
-	if (from_chars(uidname.data(), uidname.data() + uidname.size(),
-	    id).ec == errc())
+	if (parsenum(uidname, id))
 	    pwd = getpwuid(id);			// NOLINT
 	else
 	    pwd = getpwnam(uidname.c_str());	// NOLINT
@@ -2150,6 +2146,14 @@ int Daemon::watchloop(void) {
 	    (void)kill(w.pid, sig);
 #endif
 	};
+	auto retire = [&](Worker &w) {
+#ifdef _WIN32
+	    forward(w, SERVICE_CONTROL_STOP);
+#else
+	    kill(w.pid, SIGINT);
+#endif
+	    w.kill = now + stopms;
+	};
 	auto recycle = [&](Worker &w, const tchar *err) {
 	    struct pidstat ps;
 
@@ -2298,13 +2302,10 @@ int Daemon::watchloop(void) {
 	quit = qflag || !keep;
 	for (Worker &w : wkrs) {
 	    if (quit && !w.kill) {
-		if (!qflag)		// qflag signals were forwarded
-#ifdef _WIN32
-		    forward(w, SERVICE_CONTROL_STOP);
-#else
-		    kill(w.pid, SIGINT);
-#endif
-		w.kill = now + stopms;
+		if (qflag)		// qflag signals were forwarded
+		    w.kill = now + stopms;
+		else
+		    retire(w);
 	    } else if (w.kill && now >= w.kill) {
 #ifndef _WIN32
 		int ksig = cfg.get(T("watch.corekill"), false) ? SIGQUIT :
@@ -2402,12 +2403,7 @@ int Daemon::watchloop(void) {
 		if (live <= count)
 		    break;
 		if (!w.kill) {
-#ifdef _WIN32
-		    forward(w, SERVICE_CONTROL_STOP);
-#else
-		    kill(w.pid, SIGINT);
-#endif
-		    w.kill = now + stopms;
+		    retire(w);
 		    --live;
 		}
 	    }
@@ -2519,9 +2515,7 @@ int Daemon::watchloop(void) {
 	    if (w.kill)
 		wake = (min)(wake, w.kill);
 	}
-	if (pending)
-	    wake = (min)(wake, now + 100);
-	if (!dying.empty())
+	if (pending || !dying.empty())
 	    wake = (min)(wake, now + 100);
 	(void)dlog.close();
 #ifdef _WIN32

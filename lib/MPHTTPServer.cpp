@@ -66,14 +66,6 @@ void MPHTTPSocket::get(bool) {
     reply();
 }
 
-// the whole value or fail: from_chars stops at trailing junk
-template<class T> bool ShMemHTTPSocket::number(const char *s, T &val) {
-    const char *end = s + strlen(s);
-    const auto [p, ec] = from_chars(s, end, val);
-
-    return ec == errc() && p == end;
-}
-
 void ShMemHTTPSocket::cleanup(bool force) {
     if (filemem) {
 #ifdef _WIN32
@@ -150,7 +142,7 @@ void ShMemHTTPSocket::post(void) {
 	struct shmid_ds ds;
 	int id;
 
-	if (!number(val, id)) {
+	if (!parsenum(val, id)) {
 	    error(400);
 	    return;
 	} else if (id != shmid) {
@@ -173,7 +165,7 @@ void ShMemHTTPSocket::post(void) {
 	}
 #endif
 	// client sizes must stay inside the segment
-	if ((val = attr("X-Shm-Size")) == nullptr || !number(val, len) ||
+	if ((val = attr("X-Shm-Size")) == nullptr || !parsenum(val, len) ||
 	    len > shmsz) {
 	    error(400);
 	    return;

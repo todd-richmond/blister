@@ -189,6 +189,7 @@ private:
     void pollSocket(DispatchSocket &ds, dspcb_t cb, ulong timeout,
 	DispatchMsg msg);
     void retry(DispatchSocket &ds);
+    bool schedule(DispatchTimer &dt, msec_t tmt);
     void unmapSocket(DispatchSocket &ds, socket_t fd);
 
     void cleanup(void);
@@ -206,29 +207,16 @@ private:
     void reclaim(void);
     void reset(void) const;
     int run(void);
+    msec_t ticks(void) const {
+	const msec_t now = cache.load(memory_order_relaxed);
+
+	return LIKELY(now) ? now : mticks();
+    }
     uint unstall(msec_t now, uint msec);
     // force skips the awake worker cap
     void wake(uint cnt = 1, bool force = false);
     void wakeup(ulong msec);
-    bool worker(void) {
-	Thread *t;
-	uint_fast32_t w = workers.load(memory_order_relaxed);
-
-	do {
-	    if (w >= maxthreads || shutdown.load(memory_order_relaxed))
-		return false;
-	} while (!workers.compare_exchange_weak(w, w + 1,
-	    memory_order_relaxed));
-	t = new Thread();
-	if (UNLIKELY(!t->start(worker, this, stacksz, this))) {
-	    delete t;
-	    workers.fetch_sub(1, memory_order_relaxed);
-	    return false;
-	}
-	while ((t = wait(0)) != nullptr)
-	    delete t;
-	return true;
-    }
+    bool worker(void);
     static void nosigpipe(void);
     static int worker(void *param);
 
@@ -287,7 +275,10 @@ public:
     explicit DispatchObj(Dispatcher &d, DispatchObjCB cb = nullptr): dcb(cb),
 	dspr(d) {}
     DispatchObj(child_t, DispatchObj &parent, DispatchObjCB cb = nullptr);
+    DispatchObj(const DispatchObj &) = delete;
     virtual ~DispatchObj();
+
+    DispatchObj &operator =(const DispatchObj &) = delete;
 
     Dispatcher &dispatcher(void) const { return dspr; }
     bool error(void) const {
@@ -320,8 +311,6 @@ protected:
 private:
     class BLISTER Group: nocopy {
     public:
-	Group() = default;
-
 	ObjectList<DispatchObj> glist;
 	RefCount refcount;
 	bool active = false;
@@ -331,7 +320,6 @@ private:
 
     Group *group = nullptr;
 
-    DispatchObj &operator =(const DispatchObj &obj) = delete;
     friend class Dispatcher;
 };
 
@@ -362,7 +350,6 @@ public:
     static constexpr msec_t DSP_NEVER_DUE = (msec_t)-1;
     static constexpr msec_t DSP_FIRING = DSP_NEVER_DUE - 1;
 
-    DispatchTimer(const DispatchTimer &) = delete;
     explicit DispatchTimer(Dispatcher &d, ulong msec = DSP_NEVER):
 	DispatchObj(d), to(msec) { init(); }
     DispatchTimer(Dispatcher &d, ulong msec, DispatchObjCB cb):
@@ -406,7 +393,6 @@ class BLISTER DispatchSocket: public DispatchTimer, public Socket {
 public:
     explicit DispatchSocket(Dispatcher &d, int type = SOCK_STREAM, ulong msec =
 	DSP_NEVER): DispatchTimer(d, msec), Socket(type) {}
-    DispatchSocket(const DispatchSocket &) = delete;
     DispatchSocket(Dispatcher &d, const Socket &s, ulong msec = DSP_NEVER):
 	DispatchTimer(d, msec), Socket(s) {}
     explicit DispatchSocket(DispatchObj &parent, int type = SOCK_STREAM, ulong

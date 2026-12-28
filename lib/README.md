@@ -21,7 +21,8 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
   - `Resolver::Request` queries; `ResolverResponse` iterates records.
   - `Resolver::Addr` returns RFC 6724 ordered `addresses()` from IP literals, hosts, `localhost`, own hostname, then A/AAAA over the search list.
   - `Resolver::MX` returns preference-ordered `hosts()`; `Resolver::Name` returns `name()` from hosts or PTR.
-  - Config `dns.resolver.<name>.*` is listed in the class comment; defaults come from `resolvconf` (Unix `/etc/resolv.conf`, Windows adapters).
+  - Config `dns.resolver.<name>.*` is listed in the class comment; defaults come from `resolvconf` (Unix `/etc/resolv.conf`, Windows adapters), then `LOCALDOMAIN` and `RES_OPTIONS`; `127.0.0.1` is skipped unless it is the only server.
+  - SERVFAIL, NOTIMP and REFUSED replies retry an untried server (glibc); `use-vc` applies to every `Request`.
   - `metrics()` adds CoreDNS-style `dns_cache_*` and `dns_forward_*` families; `dtiming` records `dns::query(<ip>)` and `dns::cache(<ip>)`.
   - IDN needs libidn2 (Windows `IdnToAscii`); otherwise only ASCII domains resolve.
 - [Streams.h](Streams.h): `faststreambuf` buffers device I/O; `bufferstream` builds strings; `memstream` reads memory; `nullstream` discards output.
@@ -41,11 +42,11 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
   - `ClientPool::metrics(w)` writes per-server `http_client_*` series labeled `pool`, `server_address`, and `server_port`, plus `http_client_open_connections{state}`, `http_client_active_requests`, and `http_client_retries_total`.
 - [HTTPServer.h](HTTPServer.h)
   - `HTTPServerSocket` serves HTTP and `http.docroot` (default `${installdir}/htdocs`); replace mapped files atomically.
-  - `metrics()` writes `http_server_accepted_connections_total`, `http_server_open_connections`, and the `http_server_*` request families.
+  - `metrics()` writes `http_server_accepted_connections_total`, `http_server_open_connections`, the `http_server_*` request families, and `process_*`.
   - Scrapes support `timing=N`, `name[]=`, and `prometheus.label.*`.
 - [Prometheus.h](Prometheus.h)
-  - `PrometheusWriter` formats `/metrics` and drops a family reused with another type; `PrometheusMetrics` tracks series, and `series()` returns a permanent handle; `PrometheusFamily`, `PrometheusStr`, `PrometheusLabel`, and `PrometheusLabels` describe them.
-  - Registries `cntrstats`, `gaugestats` (double values), `gdstats`, `sumstats`, and `tdstats`; distributions default to unit `seconds` and `DurationBounds`, `add`/`remove` take numbers or `chrono` durations (as seconds), and `record(start)` observes elapsed seconds.
+  - `PrometheusWriter` formats `/metrics` and drops a family reused with another type; `process()` writes standard `process_*` CPU, memory, start time and descriptor metrics; `stateset()` takes labels; `PrometheusMetrics` tracks series, and `series()` returns a permanent handle; `PrometheusFamily`, `PrometheusStr`, `PrometheusLabel`, and `PrometheusLabels` describe them.
+  - Registries `cntrstats` (fractional adds allowed), `gaugestats` (double values), `gdstats`, `sumstats`, and `tdstats`; distributions default to unit `seconds` and `DurationBounds`, `add`/`remove` take numbers or `chrono` durations (as seconds), and `record(start)` observes elapsed seconds.
   - `PrometheusHTTPStats` counts requests by status class, a duration histogram, and body bytes for servers and clients.
 - [MPHTTPServer.h](MPHTTPServer.h)
   - `MPHTTPDaemon` supervises workers; `MPHTTPDispatcher` dispatches; `MPHTTPSocket` handles requests; `MPHTTPListenSocket` accepts; `SimpleMPHTTPListenSocket` constructs handlers.

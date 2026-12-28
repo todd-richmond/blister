@@ -39,7 +39,7 @@ public:
     // listen address, nullptr before listen()
     const Sockaddr *address(void) const;
     bool complete(void) const {
-	uint m = maxreq;
+	const uint m = maxreq;
 
 	return retired || (m && totreq >= m);
     }
@@ -135,9 +135,6 @@ protected:
     virtual bool onPost(const char *name, void *mem, ulong len) = 0;
     void post(void) override;
     void replydone(DispatchObjCB cb) override;
-
-private:
-    template<class T> static bool number(const char *s, T &val);
 };
 
 class BLISTERTLS MPHTTPListenSocket: public DispatchListenSocket {

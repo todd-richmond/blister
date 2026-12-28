@@ -21,15 +21,18 @@
 #include "Config.h"
 #include "Prometheus.h"
 #include "Timing.h"
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/resource.h>
+#endif
 
 // UNIX loaders may try to construct static objects > 1 time
 template<PrometheusWriter::Type T>
 static PrometheusMetrics &registry(void) {
-    static constexpr bool dist = T == PrometheusWriter::GaugeHistogram ||
-	T == PrometheusWriter::Histogram || T == PrometheusWriter::Summary;
-    static PrometheusMetrics metrics(T, dist && T !=
-	PrometheusWriter::Summary ? span(PrometheusMetrics::DurationBounds) :
-	span<const double>(), dist ? "seconds" : "");
+    using enum PrometheusWriter::Type;
+    static PrometheusMetrics metrics(T, T == GaugeHistogram || T == Histogram ?
+	span(PrometheusMetrics::DurationBounds) : span<const double>(),
+	T == Counter || T == Gauge ? "" : "seconds");
 
     return metrics;
 }
@@ -40,6 +43,8 @@ PrometheusMetrics &gdstats(registry<PrometheusWriter::GaugeHistogram>());
 PrometheusMetrics &sumstats(registry<PrometheusWriter::Summary>());
 PrometheusMetrics &tdstats(registry<PrometheusWriter::Histogram>());
 string_view PrometheusWriter::pfx;
+static const double started = chrono::duration<double>(
+    chrono::system_clock::now().time_since_epoch()).count();
 
 // Prometheus 3 defaults to allow-utf-8, as does a plain curl
 PrometheusWriter::PrometheusWriter(const char *accept) {
@@ -55,12 +60,14 @@ void PrometheusWriter::counter(const PrometheusFamily &f, ullong val,
     sample("_total", labels, val);
 }
 
-void PrometheusWriter::buckets(Type type, span<const double> bounds,
-    span<const uint64_t> counts, double sum, PrometheusLabels labels) {
-    bool gauge = type == GaugeHistogram;
+void PrometheusWriter::buckets(const PrometheusFamily &f, Type type,
+    span<const double> bounds, span<const uint64_t> counts, double sum,
+    PrometheusLabels labels) {
+    const bool gauge = type == GaugeHistogram;
     uint64_t cnt = 0;
     string le;
 
+    family(f, type);
     if (skip)
 	return;
     for (size_t i = 0; i < counts.size(); ++i) {
@@ -96,13 +103,16 @@ void PrometheusWriter::family(const PrometheusFamily &f, Type type) {
 	"counter", "gauge", "gaugehistogram", "histogram", "info", "stateset",
 	"summary"
     };
-    static constexpr string_view suffixes[] = {
-	"_total", "", "", "", "_info", "", ""
+    // sample suffixes; the first is stripped from counter and info names
+    static constexpr string_view sfxs[][3] = {
+	{"_total"}, {}, {"_bucket", "_gcount", "_gsum"},
+	{"_bucket", "_count", "_sum"}, {"_info"}, {}, {"_count", "_sum"}
     };
     string &n = tmp;
     const size_t ulen = f.unit.size();
     string qname;
-    string_view sfx(suffixes[type]);
+    const string_view sfx(type == Counter || type == Info ? sfxs[type][0] :
+	string_view());
 
     (n = pfx) += f.name;
     if (!utf8 && !PrometheusStr::legacy(n, true))
@@ -117,18 +127,9 @@ void PrometheusWriter::family(const PrometheusFamily &f, Type type) {
     cur = type;
     name.swap(n);
     quote = utf8 && !PrometheusStr::legacy(name, true);
-    skip = !names.empty() && ranges::none_of(names, [&](const string &m) {
-	if (!m.starts_with(name))
-	    return false;
-	const string_view tail = string_view(m).substr(name.size());
-
-	if (tail.empty() || tail == sfx)
-	    return true;
-	if (type == GaugeHistogram)
-	    return tail == "_bucket" || tail == "_gcount" || tail == "_gsum";
-	return ((type == Histogram || type == Summary) &&
-	    (tail == "_count" || tail == "_sum")) ||
-	    (type == Histogram && tail == "_bucket");
+    skip = !names.empty() && ranges::none_of(names, [&](string_view m) {
+	return m.starts_with(name) && (m.size() == name.size() ||
+	    ranges::contains(sfxs[type], m.substr(name.size())));
     });
     if (skip)
 	return;
@@ -179,19 +180,6 @@ void PrometheusWriter::gauge(const PrometheusFamily &f, double val,
     sample("", labels, val);
 }
 
-void PrometheusWriter::gaugehistogram(const PrometheusFamily &f,
-    span<const double> bounds, span<const uint64_t> counts, double sum,
-    PrometheusLabels labels) {
-    family(f, GaugeHistogram);
-    buckets(GaugeHistogram, bounds, counts, sum, labels);
-}
-
-void PrometheusWriter::histogram(const PrometheusFamily &f, span<const double>
-    bounds, span<const uint64_t> counts, double sum, PrometheusLabels labels) {
-    family(f, Histogram);
-    buckets(Histogram, bounds, counts, sum, labels);
-}
-
 void PrometheusWriter::info(const PrometheusFamily &f, PrometheusLabels
     labels) {
     family(f, Info);
@@ -214,13 +202,11 @@ void PrometheusWriter::labels(const Config &cfg) {
     const tstring keys(cfg.get(T("prometheus.labels")));
 
     for (tstring_view v(keys); !v.empty(); ) {
-	size_t comma = v.find(',');
-	tstring_view n(v.substr(0, comma));
+	const size_t comma = v.find(',');
+	const tstring_view n(trim(v.substr(0, comma)));
 	tstring val;
 
 	v = comma == v.npos ? tstring_view() : v.substr(comma + 1);
-	n.remove_prefix(min(n.find_first_not_of(T(" \t")), n.size()));
-	n = n.substr(0, n.find_last_not_of(T(" \t")) + 1);
 	if (n.empty() || (val = cfg.get(tstring(T("prometheus.label.")) +=
 	    n)).empty())
 	    continue;
@@ -239,22 +225,48 @@ void PrometheusWriter::labels(const Config &cfg) {
 }
 
 void PrometheusWriter::number(string &s, double val) {
+    const auto bits = bit_cast<uint64_t>(val);
     char buf[32];
 
-    s.append(buf, to_chars(buf, buf + sizeof (buf), val).ptr);
+    // -ffast-math folds isnan/isinf to false
+    if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL)
+	s += bits << 12 ? "NaN" : (int64_t)bits < 0 ? "-Inf" : "+Inf";
+    else
+	s.append(buf, to_chars(buf, buf + sizeof (buf), val).ptr);
 }
 
-void PrometheusWriter::putlabel(string &out, const PrometheusLabel &l) {
-    if (l.name.flags & PrometheusStr::Name)
-	out += l.name;
-    else
-	labelname(out, l.name);
-    out += "=\"";
-    if (l.value.flags & PrometheusStr::Clean)
-	out += l.value;
-    else
-	escape(out, l.value);
-    out += '"';
+void PrometheusWriter::process(void) {
+    struct pidstat ps;
+#ifdef __linux__
+    const int err = pidmem(0, &ps);	// skips the slow smaps_rollup
+#else
+    const int err = pidstat(0, &ps);
+#endif
+
+    if (!err) {
+	family({"process_cpu_seconds", "Total user and system CPU time",
+	    "seconds"}, Counter);
+	sample("_total", {}, (double)(ps.utime + ps.stime) / 1000);
+	gauge({"process_resident_memory_bytes", "Resident memory size",
+	    "bytes"}, (double)(ps.rss * 1024));
+	gauge({"process_virtual_memory_bytes", "Virtual memory size",
+	    "bytes"}, (double)(ps.sz * 1024));
+    }
+    gauge({"process_start_time_seconds", "Start time since the Unix epoch",
+	"seconds"}, started);
+#ifndef _WIN32
+    if (DIR *dir = opendir("/dev/fd")) {
+	double fds = -3;		// ".", ".." and dir's own descriptor
+
+	while (readdir(dir))
+	    ++fds;
+	closedir(dir);
+	gauge({"process_open_fds", "Open file descriptors"}, fds);
+    }
+    if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl))
+	gauge({"process_max_fds", "Maximum open file descriptors"},
+	    (double)rl.rlim_cur);
+#endif
 }
 
 template<class V>
@@ -301,36 +313,36 @@ void PrometheusWriter::sample(string_view suffix, PrometheusLabels labels,
 	    if (comma)
 		buf += ',';
 	    comma = true;
-	    putlabel(buf, l);
+	    if (l.name.flags & PrometheusStr::Name)
+		buf += l.name;
+	    else
+		labelname(buf, l.name);
+	    buf += "=\"";
+	    if (l.value.flags & PrometheusStr::Clean)
+		buf += l.value;
+	    else
+		escape(buf, l.value);
+	    buf += '"';
 	}
     }
     if (quote || lbls)
 	buf += '}';
+    buf += ' ';
     if constexpr (is_floating_point_v<V>) {
-	// -ffast-math folds isnan/isinf to false
-	auto bits = bit_cast<uint64_t>((double)val);
-
-	if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {
-	    buf += bits << 12 ? " NaN" : (int64_t)bits < 0 ? " -Inf" : " +Inf";
-	} else {
-	    buf += ' ';
-	    number(buf, val);
-	}
-	buf += '\n';
+	number(buf, val);
     } else {
 	char num[24];
 
-	buf += ' ';
 	buf.append(num, to_chars(num, num + sizeof (num), val).ptr);
-	buf += '\n';
     }
+    buf += '\n';
 }
 
 void PrometheusWriter::stateset(const PrometheusFamily &f,
-    initializer_list<pair<string_view, bool>> states) {
+    initializer_list<pair<string_view, bool>> states, PrometheusLabels labels) {
     family(f, StateSet);
     for (const auto &[state, on] : states)
-	sample("", {{name, state}}, on ? 1 : 0);
+	sample("", labels, on ? 1 : 0, {{name, state}});
 }
 
 void PrometheusWriter::summary(const PrometheusFamily &f, ullong count,
@@ -350,22 +362,15 @@ void PrometheusWriter::timing(const Timing &t, size_t top) {
     }();
     if (!top)
 	return;
-    const vector<Timing::Row> rows(t.snapshot(false, top));
-
-    if (rows.empty())
-	return;
-    family({"timing", "Call durations", "seconds"}, Histogram);
-    if (skip)
-	return;
-    for (const Timing::Row &row : rows) {
+    for (const Timing::Row &row : t.snapshot(false, top)) {
 #ifdef UNICODE
 	const string key(tstringtoastring(row.key));
 #else
 	const string_view key(row.key);
 #endif
 
-	buckets(Histogram, bounds, row.cnts, (double)row.tot / 1e6,
-	    {{"key", key}});
+	histogram({"timing", "Call durations", "seconds"}, bounds, row.cnts,
+	    (double)row.tot / 1e6, {{"key", key}});
     }
 }
 
@@ -373,11 +378,10 @@ void PrometheusWriter::timing(const Timing &t, size_t top) {
 string PrometheusWriter::underscore(string_view n, bool metric) {
     string r;
 
-    if (n.empty() || (n[0] >= '0' && n[0] <= '9'))
-	r += '_';
     for (char c : n) {
 	if (((uchar)c & 0xc0) != 0x80)
-	    r += PrometheusStr::legacy(c, metric) ? c : '_';
+	    r += PrometheusStr::legacy(c, metric) && !(r.empty() && c >= '0' &&
+		c <= '9') ? c : '_';
     }
     return r;
 }
@@ -443,9 +447,7 @@ void PrometheusHTTPStats::report(PrometheusWriter &w, string_view pfx,
 
 	for (size_t i = 0; i < d.size(); ++i)
 	    d[i] = e.stats.durations[i].load(memory_order_relaxed);
-	w.family({n, "HTTP request duration", "seconds"},
-	    PrometheusWriter::Histogram);
-	w.buckets(PrometheusWriter::Histogram,
+	w.histogram({n, "HTTP request duration", "seconds"},
 	    PrometheusMetrics::DurationBounds, d,
 	    (double)e.stats.duration.load(memory_order_relaxed) / 1e6,
 	    e.labels);
@@ -458,55 +460,6 @@ void PrometheusHTTPStats::report(PrometheusWriter &w, string_view pfx,
     for (const Entry &e : entries)
 	w.counter({n, "HTTP response body size", "bytes"},
 	    e.stats.resbytes.load(memory_order_relaxed), e.labels);
-}
-
-PrometheusMetrics::Series &PrometheusMetrics::create(const PrometheusStr
-    &name, PrometheusLabels labels, strhash_t hash) {
-    {
-	FastSpinRLocker lkr(lck);
-
-	if (auto it = smap.find(hash); it != smap.end())
-	    return it->second;
-    }
-
-    FastSpinWLocker lkr(lck);
-    auto [it, added] = smap.try_emplace(hash);
-    Series &ser = it->second;
-    size_t len = 0;
-
-    if (!added)
-	return ser;
-
-    Family &fam = family(name);
-
-    for (const PrometheusLabel &l : labels)
-	len += l.name.size() + l.value.size();
-    // reserved so the label views stay valid
-    ser.text.reserve(len);
-    for (const PrometheusLabel &l : labels) {
-	size_t pos = ser.text.size();
-	auto own = [&](size_t off, size_t n) {
-	    PrometheusStr str(string_view(ser.text).substr(off, n));
-
-	    str.hash = charhash(str.data(), str.size());
-	    str.flags = PrometheusStr::classify(str);
-	    return str;
-	};
-
-	ser.text += l.name;
-	ser.text += l.value;
-	ser.labels.emplace_back(own(pos, l.name.size()), own(pos +
-	    l.name.size(), l.value.size()));
-    }
-    if (type == PrometheusWriter::Histogram ||
-	type == PrometheusWriter::GaugeHistogram) {
-	ser.bounds = fam.bounds;
-	ser.buckets = make_unique<atomic<uint64_t>[]>(fam.bounds.size() + 1);
-    }
-    ser.hash = hash;
-    ser.type = type;
-    fam.series.push_back(&ser);
-    return ser;
 }
 
 void PrometheusMetrics::describe(const PrometheusFamily &f,
@@ -548,25 +501,31 @@ void PrometheusMetrics::report(PrometheusWriter &w) const {
 	return f->name;
     });
     for (const Family *fam : sorted) {
-	w.family({fam->name, fam->help, fam->unit}, type);
+	const PrometheusFamily f{fam->name, fam->help, fam->unit};
+
+	w.family(f, type);
 	if (w.skip)
 	    continue;
 	buckets.resize(fam->bounds.size() + 1);
 	for (const Series *ser : fam->series) {
 	    const PrometheusLabels lbls(ser->labels.data(), ser->labels.size());
+	    const uint64_t cnt = ser->count.load(memory_order_relaxed);
 	    const double sum = ser->sum.load(memory_order_relaxed);
 
 	    if (type == PrometheusWriter::Counter) {
-		w.sample("_total", lbls, ser->count.load(memory_order_relaxed));
+		if (sum != 0)		// fractional adds
+		    w.sample("_total", lbls, (double)cnt + sum);
+		else
+		    w.sample("_total", lbls, cnt);
 	    } else if (type == PrometheusWriter::Gauge) {
 		w.sample("", lbls, sum);
 	    } else if (type == PrometheusWriter::Summary) {
-		w.sample("_count", lbls, ser->count.load(memory_order_relaxed));
+		w.sample("_count", lbls, cnt);
 		w.sample("_sum", lbls, sum);
 	    } else {
 		for (size_t i = 0; i < buckets.size(); ++i)
 		    buckets[i] = ser->buckets[i].load(memory_order_relaxed);
-		w.buckets(type, fam->bounds, buckets, sum, lbls);
+		w.buckets(f, type, fam->bounds, buckets, sum, lbls);
 	    }
 	}
     }
@@ -600,10 +559,54 @@ PrometheusMetrics::Series &PrometheusMetrics::series(const PrometheusStr
     atomic<Series *> &slot = cache[hash & (CACHESIZE - 1)];
 
     ser = slot.load(memory_order_acquire);
-    if (UNLIKELY(!ser || ser->hash != hash)) {
-	ser = &create(name, labels, hash);
-	slot.store(ser, memory_order_release);
+    if (LIKELY(ser && ser->hash == hash))
+	return *ser;
+    {
+	FastSpinRLocker lkr(lck);
+
+	if (auto it = smap.find(hash); it != smap.end()) {
+	    slot.store(&it->second, memory_order_release);
+	    return it->second;
+	}
     }
+
+    FastSpinWLocker lkr(lck);
+    auto [it, added] = smap.try_emplace(hash);
+
+    ser = &it->second;
+    if (added) {
+	Family &fam = family(name);
+	size_t len = 0;
+
+	for (const PrometheusLabel &l : labels)
+	    len += l.name.size() + l.value.size();
+	ser->text.reserve(len);		// so the label views stay valid
+	for (const PrometheusLabel &l : labels) {
+	    const size_t pos = ser->text.size();
+	    const auto own = [ser](size_t off, size_t n) {
+		PrometheusStr str(string_view(ser->text).substr(off, n));
+
+		str.hash = charhash(str.data(), str.size());
+		str.flags = PrometheusStr::classify(str);
+		return str;
+	    };
+
+	    ser->text += l.name;
+	    ser->text += l.value;
+	    ser->labels.emplace_back(own(pos, l.name.size()), own(pos +
+		l.name.size(), l.value.size()));
+	}
+	if (type == PrometheusWriter::Histogram ||
+	    type == PrometheusWriter::GaugeHistogram) {
+	    ser->bounds = fam.bounds;
+	    ser->buckets = make_unique<atomic<uint64_t>[]>(fam.bounds.size() +
+		1);
+	}
+	ser->hash = hash;
+	ser->type = type;
+	fam.series.push_back(ser);
+    }
+    slot.store(ser, memory_order_release);
     return *ser;
 }
 

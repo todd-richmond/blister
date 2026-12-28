@@ -30,9 +30,6 @@ uint Dispatcher::socketmsg;
 
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#ifndef EPOLLRDHUP
-#define EPOLLRDHUP 0x2000
-#endif
 
 using event_t = epoll_event;
 
@@ -296,6 +293,36 @@ int Dispatcher::run() {
     return 0;
 }
 
+bool Dispatcher::worker(void) {
+    Thread *t;
+    uint_fast32_t w = workers.load(memory_order_relaxed);
+
+    do {
+	if (w >= maxthreads || shutdown.load(memory_order_relaxed))
+	    return false;
+    } while (!workers.compare_exchange_weak(w, w + 1, memory_order_relaxed));
+    t = new Thread();
+    if (UNLIKELY(!t->start(worker, this, stacksz, this))) {
+	delete t;
+	workers.fetch_sub(1, memory_order_relaxed);
+	return false;
+    }
+    while ((t = wait(0)) != nullptr)
+	delete t;
+    return true;
+}
+
+// Linux socket writes raise SIGPIPE in the writing thread
+void Dispatcher::nosigpipe(void) {
+#ifndef _WIN32
+    sigset_t sigs;
+
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &sigs, NULL);
+#endif
+}
+
 int Dispatcher::worker(void *param) {
     nosigpipe();
     return ((Dispatcher *)param)->run();
@@ -434,17 +461,6 @@ int Dispatcher::onStart() {
 
 #else
 
-// Linux socket writes raise SIGPIPE in the writing thread
-void Dispatcher::nosigpipe(void) {
-#ifndef _WIN32
-    sigset_t sigs;
-
-    sigemptyset(&sigs);
-    sigaddset(&sigs, SIGPIPE);
-    pthread_sigmask(SIG_BLOCK, &sigs, NULL);
-#endif
-}
-
 int Dispatcher::onStart() {
     msec_t now;
 
@@ -499,7 +515,7 @@ int Dispatcher::onStart() {
 	NULL);
     RETRY(kevent(evtfd, &evts[0], 1, NULL, 0, NULL));
 #endif
-#ifndef DSP_POLL
+#if defined(DSP_DEVPOLL) || defined(DSP_KQUEUE)
     fcntl(evtfd, F_SETFD, FD_CLOEXEC);
 #endif
 #ifdef DSP_DEVPOLL
@@ -1050,9 +1066,7 @@ void Dispatcher::setTimer(DispatchTimer &dt, DispatchObj::DispatchObjCB cb,
 	    now = 0;
 	    tmt = DispatchTimer::DSP_NEVER_DUE;
 	} else {
-	    now = cache.load(memory_order_relaxed);
-	    if (UNLIKELY(!now))
-		now = mticks();
+	    now = ticks();
 	    tmt = now + msec;
 	}
 	// flag first so an expiry racing the set below is not dropped
@@ -1060,15 +1074,8 @@ void Dispatcher::setTimer(DispatchTimer &dt, DispatchObj::DispatchObjCB cb,
 	dt.callback(cb);
 	dt.flags |= DSP_Scheduled;
 	olock.unlock();
-	tlock.lock();
-	timers.set(dt, tmt);
-	if (UNLIKELY(tmt < due)) {
-	    due = tmt;
-	    tlock.unlock();
+	if (UNLIKELY(schedule(dt, tmt)))
 	    wakeup((ulong)(tmt - now));
-	} else {
-	    tlock.unlock();
-	}
     } else {
 	removeTimer(dt);
 	olock.lock();
@@ -1273,11 +1280,9 @@ void Dispatcher::pollSocket(DispatchSocket &ds, DispatchObj::DispatchObjCB cb,
     ds.flags |= sarray[m] | DSP_Scheduled | DSP_Armed;
 #ifdef DSP_EPOLL
     events = sockevts[m] | EPOLLERR | EPOLLHUP | EPOLLET;
-#ifdef EPOLLEXCLUSIVE
     // connection() drains accepts and MOD rejects EPOLLEXCLUSIVE
     if (UNLIKELY(m == DispatchAccept))
 	b = true;
-#endif
     b = ds.mapped && (b || (events == ds.evmask && drained));
 #endif
     ds.msg = DispatchNone;
@@ -1319,27 +1324,14 @@ void Dispatcher::pollSocket(DispatchSocket &ds, DispatchObj::DispatchObjCB cb,
     if (timeout == DispatchTimer::DSP_NEVER) {
 	removeTimer(ds);
     } else {
-	msec_t slack;
+	const msec_t cur = ds.due();
+	const msec_t slack = timeout >> 6;
 
-	now = cache.load(memory_order_relaxed);
-	if (UNLIKELY(!now))
-	    now = mticks();
-	msec_t cur = ds.due();
-
+	now = ticks();
 	tmt = now + timeout;
-	slack = timeout >> 6;
 	if (LIKELY(cur != DispatchTimer::DSP_NEVER_DUE &&
-	    cur + slack >= tmt && cur <= tmt + slack)) {
+	    cur + slack >= tmt && cur <= tmt + slack) || !schedule(ds, tmt))
 	    tmt = 0;
-	} else {
-	    tlock.lock();
-	    timers.set(ds, tmt);
-	    if (UNLIKELY(tmt < due))
-		due = tmt;
-	    else
-		tmt = 0;
-	    tlock.unlock();
-	}
     }
 #ifdef DSP_POLL
     olock.unlock();
@@ -1374,10 +1366,8 @@ void Dispatcher::pollSocket(DispatchSocket &ds, DispatchObj::DispatchObjCB cb,
 
     evt.data.ptr = &ds;
     evt.events = events;
-#ifdef EPOLLEXCLUSIVE
     if (UNLIKELY(m == DispatchAccept))
 	evt.events |= EPOLLEXCLUSIVE;
-#endif
     RETRY(ret = epoll_ctl(evtfd, op, ds.fd(), &evt));
     if (UNLIKELY(ret == -1 && op == EPOLL_CTL_MOD && errno == ENOENT)) {
 	op = EPOLL_CTL_ADD;
@@ -1454,21 +1444,25 @@ void Dispatcher::pollSocket(DispatchSocket &ds, DispatchObj::DispatchObjCB cb,
 
 // Close after a pause so callers that poll again cannot spin
 void Dispatcher::retry(DispatchSocket &ds) {
-    const msec_t tmt = mticks() + POLL_RETRY_TIME;
-
     olock.lock();
     ds.flags &= ~(DSP_SelectAll | DSP_Armed);
     ds.flags |= DSP_PollFailed;
     olock.unlock();
-    tlock.lock();
-    timers.set(ds, tmt);
-    if (tmt < due) {
-	due = tmt;
-	tlock.unlock();
+    if (schedule(ds, ticks() + POLL_RETRY_TIME))
 	wakeup(POLL_RETRY_TIME);
-    } else {
-	tlock.unlock();
-    }
+}
+
+// true if tmt is the new earliest due time that the poller must wake for
+bool Dispatcher::schedule(DispatchTimer &dt, msec_t tmt) {
+    bool earlier;
+
+    tlock.lock();
+    timers.set(dt, tmt);
+    earlier = tmt < due;
+    if (earlier)
+	due = tmt;
+    tlock.unlock();
+    return earlier;
 }
 
 void Dispatcher::addReady(DispatchObj &obj, DispatchObj::DispatchObjCB cb,
@@ -1584,10 +1578,12 @@ void Dispatcher::ready(DispatchObj &obj, bool hipri) {
 }
 
 void Dispatcher::call(DispatchObj &obj, dspcb_t cb) {
-    DispatchObj::Group *group = obj.group;
+    DispatchObj::Group *group;
     bool queued = false;
 
     olock.lock();
+    // a child constructed concurrently can create the group
+    group = obj.group;
     obj.dcb = cb;
     if (!(obj.flags & DSP_ReadyAll))
 	obj.msg = DispatchNone;
@@ -1788,8 +1784,8 @@ void DispatchListenSocket::connection() {
 #endif
 	onAccept(s);
 // edge triggered: a skipped re-arm only fires again for new connections
-#if (defined(DSP_EPOLL) && defined(EPOLLEXCLUSIVE)) || defined(DSP_KQUEUE)
-	s = Socket();
+#if defined(DSP_EPOLL) || defined(DSP_KQUEUE)
+	s = SOCK_INVALID;
 #else
 	break;
 #endif
