@@ -321,7 +321,7 @@ void HTTPServerSocket::readpost() {
 	    const size_t ext = min(line.find_first_of("; \t"), line.size());
 
 	    if (!parsenum(line.substr(0, ext), chunksize, 16) ||
-		line.find('\r', ext) != line.npos) {
+		line.substr(ext).contains('\r')) {
 		error(400, true);
 		return;
 	    }
@@ -631,13 +631,14 @@ template<class F>
 bool HTTPServerSocket::splitargs(char *buf, const F &f) {
     while (buf) {
 	char *rest = strchr(buf, '&');
-	char *eq;
 
 	if (rest)
 	    *rest++ = '\0';
 	buf += strspn(buf, " \t");
 	if (*buf) {
-	    if ((eq = strchr(buf, '=')) != nullptr) {
+	    char *eq = strchr(buf, '=');
+
+	    if (eq) {
 		*eq++ = '\0';
 		URL::unescape(eq);
 	    }

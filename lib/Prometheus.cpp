@@ -226,13 +226,15 @@ void PrometheusWriter::labels(const Config &cfg) {
 
 void PrometheusWriter::number(string &s, double val) {
     const auto bits = bit_cast<uint64_t>(val);
-    char buf[32];
 
     // -ffast-math folds isnan/isinf to false
-    if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL)
+    if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {
 	s += bits << 12 ? "NaN" : (int64_t)bits < 0 ? "-Inf" : "+Inf";
-    else
+    } else {
+	char buf[32];
+
 	s.append(buf, to_chars(buf, buf + sizeof (buf), val).ptr);
+    }
 }
 
 void PrometheusWriter::process(void) {

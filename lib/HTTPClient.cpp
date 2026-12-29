@@ -1084,6 +1084,7 @@ bool HTTPClient::send(tstring_view op, const tchar *path, const void *data,
 }
 
 bool HTTPClient::sendbegin(tstring_view op, const tchar *path) {
+    // cppcheck-suppress variableScope
     tstring abs;
     ulong len = Unknown;
 

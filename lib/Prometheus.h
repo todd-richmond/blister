@@ -181,9 +181,9 @@ public:
     class BLISTER Series: nocopy {
     public:
 	// counter increment, gauge delta or distribution observation
-	void add(arithmetic auto val) {
+	template<arithmetic T> void add(T val) {
 	    if (type == PrometheusWriter::Counter) {
-		if constexpr (floating_point<decltype(val)>)
+		if constexpr (floating_point<T>)
 		    sum.fetch_add(val, memory_order_relaxed);
 		else
 		    count.fetch_add((uint64_t)val, memory_order_relaxed);

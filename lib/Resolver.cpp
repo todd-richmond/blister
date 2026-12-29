@@ -492,7 +492,7 @@ void Resolver::SysConfig::adapters(vector<Sockaddr> &all) {
 
 void Resolver::SysConfig::domains(string_view list, bool first) {
     search.clear();
-    split(list, ", \t", [&](string_view tok) {
+    split(list, ", \t", [this, first](string_view tok) {
 	if (tok == "." || (first && !search.empty()))	// root: tried as-is
 	    return;
 
@@ -2358,17 +2358,18 @@ void Resolver::Request::query(DispatchCallback cb, ResolverResponse *out,
     Resolver::Impl &im = *resolver.impl;
     Resolver::Query q;
 
+    using enum DNSMode;
     if (im.usevc.load(memory_order_relaxed))
-	mode = DNSMode::TCP;
+	mode = TCP;
     caller = cb;
     o_resp = out;
-    fallback = tcpfallback && mode == DNSMode::UDP;
+    fallback = tcpfallback && mode == UDP;
     if (!q.set(qname, qtype, qclass, im.udp.ednssize())) {
 	*out = ResolverResponse(EINVAL);
 	cb.ready();
 	return;
     }
-    (mode == DNSMode::TCP ? im.tcp : im.udp).query(*this, q);
+    (mode == TCP ? im.tcp : im.udp).query(*this, q);
 }
 
 void Resolver::Request::sendResponse(const ResolverResponse &resp) {

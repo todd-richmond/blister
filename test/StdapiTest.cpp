@@ -941,7 +941,7 @@ WARN_POP()
 	for (uint i = 0; i < 8; ++i)
 	    clients.push_back(make_unique<StickyClient>(dspr, pool,
 		res[i % 2]));
-	for (auto &c : clients)
+	for (const auto &c : clients)
 	    c->next();
 	pool.release(res[0]);
 	pool.release(res[1]);
