@@ -127,7 +127,9 @@ private:
     unique_ptr<char[]> fbuf;
     int ffd = -1;
     ulong fleft = 0;
+#ifdef __linux__
     off_t foff = 0;
+#endif
     usec_t hstart = 0;
     bool ka = false, nagleon = true, staticfile = false;
     Method method = Method::Other;
