@@ -169,16 +169,14 @@ void HTTPServerSocket::fileclose(void) {
     fleft = 0;
 }
 
+#ifdef __linux__
 // plain sockets, and TLS with kernel TLS, send files without a user space copy
 bool HTTPServerSocket::filedirect(void) const {
-#ifdef __linux__
     const SocketLayer *l = layer();
 
     return !l || l->ktls();
-#else
-    return false;
-#endif
 }
+#endif
 
 // 1: iov refilled, 2: sent by sendfile(), 0: would block, -1: error
 int HTTPServerSocket::filenext(void) {

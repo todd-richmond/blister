@@ -1287,6 +1287,7 @@ void AsyncHTTPClient::Request::send(DispatchCallback cb, AsyncHTTPClient &c,
 bool AsyncHTTPClient::Request::prepare(DispatchCallback cb, AsyncHTTPClient &c,
     tstring_view op, const tchar *path, const void *data, ulong len) {
     const Method m = classify(op);
+    // cppcheck-suppress variableScope
     tstring abs;
 
     bodysz = datasz = len;

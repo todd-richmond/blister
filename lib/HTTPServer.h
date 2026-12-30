@@ -142,7 +142,9 @@ private:
     static atomic_bool paused;
 
     void fileclose(void);
+#ifdef __linux__
     bool filedirect(void) const;
+#endif
     int filenext(void);
     template<class M>
     const char *find(const M &amap, const attrkey &name) const {
