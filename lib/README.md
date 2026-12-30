@@ -41,7 +41,7 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
   - `HTTPClientPool<C>` leases blocking clients (`HTTPClient`/`HTTPTLSClient`) per `Request`; `AsyncHTTPClientPool<C>` grows `AsyncHTTPClient`/`AsyncHTTPTLSClient` connections per server. Both `Request`s have verb wrappers over `send`, `address()`, and retry replayable requests on another server after socket errors and 408/502/503/504 (not EINVAL, EFBIG or EOVERFLOW); the blocking pool keeps up to `minconnections` idle clients per server for `idletimeout` msec (0 never expires), its `Request` leases a client until `release()` or the next request and, with `maxconnections`, waits for a client (`http::wait(<section>)`).
   - `ClientPool::metrics(w)` writes per-server `http_client_*` series labeled `pool`, `server_address`, and `server_port`, plus `http_client_open_connections{state}`, `http_client_active_requests`, and `http_client_retries_total`.
 - [HTTPServer.h](HTTPServer.h)
-  - `HTTPServerSocket` serves HTTP and `http.docroot` (default `${installdir}/htdocs`); replace mapped files atomically.
+  - `HTTPServerSocket` serves HTTP and `http.docroot` (default `${installdir}/htdocs`); files over 64KB stream with `sendfile()` (Linux, plain or `tls.ktls`) else a read loop; request headers must arrive within 4x the read timeout.
   - `metrics()` writes `http_server_accepted_connections_total`, `http_server_open_connections`, the `http_server_*` request families, and `process_*`.
   - Scrapes support `timing=N`, `name[]=`, and `prometheus.label.*`.
 - [Prometheus.h](Prometheus.h)
@@ -51,7 +51,8 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
 - [MPHTTPServer.h](MPHTTPServer.h)
   - `MPHTTPDaemon` supervises workers; `MPHTTPDispatcher` dispatches; `MPHTTPSocket` handles requests; `MPHTTPListenSocket` accepts; `SimpleMPHTTPListenSocket` constructs handlers.
   - `worker.maxrequests` controls recycling; `worker.acceptmany` is startup-only.
-  - `ShMemHTTPSocket` accepts file/shared-memory POSTs from local peers only (403 otherwise); proxies must strip these headers from untrusted requests.
+  - `ShMemHTTPSocket` accepts file/shared-memory POSTs from local peers only (403 otherwise, or everywhere when `http.shm` is false, default true); proxies must strip these headers from untrusted requests.
+  - `watch.checkwait` (default 10s) bounds the watcher's `/check` probe.
 - [SMTPClient.h](SMTPClient.h)
   - `RFC821Addr` parses envelope addresses; `RFC822Addr` parses header addresses.
   - `SMTPClient` sends SMTP/LMTP mail.
@@ -59,7 +60,7 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
   - Async `vrfy` checks recipients without a transaction; `ehlo`/`helo`/`lhlo`, `auth`, `xclient`, `cmd`, `rset` and `quit` also take a callback.
   - With a `Resolver`, `connect` resolves a host and `mx` fails over across exchangers (RFC 5321); an exchanger list skips the lookup.
 - [TLSSocket.h](TLSSocket.h)
-  - `TLSContext` attaches TLS; `TLSContext::Info` has session details. Clients verify by default (`tls.verify`); `tls.sshkey=false` self-signs an ephemeral key instead of `~/.ssh/id_*`; `tls.keyalg` picks it (`EC` default, `ED25519`, `ED448`, `ML-DSA-44/65/87`; ML-DSA needs peers that verify it).
+  - `TLSContext` attaches TLS; `TLSContext::Info` has session details. Clients verify by default (`tls.verify`); `tls.ktls` enables kernel TLS (server `sendfile()` of large files); `tls.sshkey=false` self-signs an ephemeral key instead of `~/.ssh/id_*`; `tls.keyalg` picks it (`EC` default, `ED25519`, `ED448`, `ML-DSA-44/65/87`; ML-DSA needs peers that verify it).
   - `HTTPTLSServer`, `HTTPTLSClient`, and `AsyncHTTPTLSClient` add HTTPS; TLS defaults on for https URLs and ports 443 and 8443.
   - `SMTPTLSClientT` backs `SMTPTLSClient` and `AsyncSMTPTLSClient` (trailing `TLSContext &`). Port 465 defaults to implicit TLS and 587 to STARTTLS; set `tls()` or `starttls(bool)`. Async handshakes and STARTTLS don't block.
 
@@ -68,7 +69,7 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
 - [Thread.h](Thread.h)
   - `Thread` manages native threads; `ThreadGroup` coordinates and must outlive attached threads.
   - `ThreadLocal` stores values; `ThreadLocalClass` owns per-thread objects.
-  - `DLLibrary` loads libraries; `Processor` manages CPU affinity; `RefCount` tracks references.
+  - `DLLibrary` loads libraries; `Processor` gets and sets the calling thread's CPU affinity mask (first 64 CPUs); `RefCount` tracks references.
   - `SpinLock`, `SpinRWLock`, `TicketLock`, and `UnfairLock` are spin, read/write, FIFO, and unfair locks; `FastLockerTemplate`, `FastUnlockerTemplate`, and `LockerTemplate` scope them; `Condvar` waits on a mutex.
   - `TimedSemaphore`, `CountedSemaphore`, `LifoSemaphore`, and `SharedSemaphore` add millisecond waits, waiter counts, LIFO wakeups, and cross-process waits.
   - `Event` and `Process` wrap Windows events and processes.

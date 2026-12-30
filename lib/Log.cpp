@@ -795,7 +795,8 @@ void Log::endlog(Tlsdata &tlsd) {
 
 	    tm = gmt ? gmtime_r(&now_sec, &tmbuf) :
 		localtime_r(&now_sec, &tmbuf);
-	    tstrftime(tbuf, std::size(tbuf), fmt.c_str(), tm);
+	    if (!tstrftime(tbuf, std::size(tbuf), fmt.c_str(), tm))
+		tbuf[0] = '\0';
 	    last_format = tbuf;
 	    last_sec = now_sec;
 #ifdef NO_PERCENT_Z
@@ -898,10 +899,8 @@ void Log::endlog(Tlsdata &tlsd) {
 	    mon[tmbuf.tm_mon], tmbuf.tm_mday, tmbuf.tm_hour, tmbuf.tm_min,
 	    tmbuf.tm_sec, tstringtoastring(hostname));
 
-	if (!mailfrom.empty() && mailfrom != T("<>")) {
-	    ss += tp == KeyVal ? " nm=" : " ";
-	    ss += tstringtoastring(mailfrom.substr(0, mailfrom.find('@')));
-	}
+	ss += tp == KeyVal && !src.empty() ? " nm=" : " ";
+	ss += tstringtoastring(src);
 	format_to(back_inserter(ss), "[{}]: {}", getpid(),
 	    tstringtoastring(tailbuf));
 	syslogsock.write(ss.data(), (uint)ss.size(), syslogaddr);

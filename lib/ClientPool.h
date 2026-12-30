@@ -255,6 +255,13 @@ protected:
 	retries.fetch_add(1, memory_order_relaxed);
 	dtiming.add(c.rkey, 0);
     }
+    // caller holds lck; a bare path gets a separator after a prefix
+    void settarget(tstring &target, const tchar *path) const {
+	target = prefix;
+	if (!prefix.empty() && *path != '/')
+	    target += (tchar)'/';
+	target += path;
+    }
     // any server not backing off
     bool up(void) const {
 	const usec_t now = uticks();
@@ -510,7 +517,7 @@ private:
 	const shared_ptr<Server> *s;
 
 	if (path)
-	    (target = prefix) += path;
+	    settarget(target, path);
 	if ((s = pick(avail)) == nullptr)
 	    return nullptr;
 	if (sel != *s)		// contended refcounts dominate selection
@@ -748,7 +755,7 @@ private:
 	const shared_ptr<Server> *s;
 
 	if (path)
-	    (target = prefix) += path;
+	    settarget(target, path);
 	if ((s = pick(avail)) == nullptr)
 	    return nullptr;
 

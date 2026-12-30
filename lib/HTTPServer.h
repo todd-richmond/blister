@@ -81,6 +81,7 @@ protected:
     void error(uint sts, bool close = false);
     void error(uint sts, const char *errstr, bool close = false);
     void reply(const char *data, ulong len);
+    // takes fd: streamed from it as the socket drains
     void reply(int fd, ulong sz);
     void reply(string_view sv = {}) { reply(sv.data(), (ulong)sv.size()); }
     void reply(uint sts) { status(sts, {}); reply(); }
@@ -124,8 +125,10 @@ private:
     char *data = nullptr;
     ulong datasz = 0, sz = 0;
     unique_ptr<char[]> fbuf;
-    char *fmap = nullptr;
-    ulong fmapsz = 0;
+    int ffd = -1;
+    ulong fleft = 0;
+    off_t foff = 0;
+    usec_t hstart = 0;
     bool ka = false, nagleon = true, staticfile = false;
     Method method = Method::Other;
     ulong postdatasz = 0, postin = 0;
@@ -136,6 +139,9 @@ private:
     static bool date;
     static atomic_bool paused;
 
+    void fileclose(void);
+    bool filedirect(void) const;
+    int filenext(void);
     template<class M>
     const char *find(const M &amap, const attrkey &name) const {
 	auto it = amap.find(name);
@@ -148,7 +154,6 @@ private:
     void scan(char *buf, ulong len, bool append = false);
     template<class F> static bool splitargs(char *buf, const F &f);
     static string_view statusmsg(uint sts);
-    void unmap(void);
     DSP_DECLARE(HTTPServerSocket, parse);
     DSP_DECLARE(HTTPServerSocket, readhdrs);
     DSP_DECLARE(HTTPServerSocket, readpost);

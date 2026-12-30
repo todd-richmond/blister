@@ -35,6 +35,7 @@ Sample, unit and load-test programs for `lib/`.
   - `-f` uses dedicated async connections with same-group callbacks instead
     of the default async pool. `-b` uses the blocking pool.
   - `-u` checks `Resolver`/`URL` host resolution on connect (IDN, https).
+  - `-m uhttpd` tests the prefork server (Unix); see `MPHTTPTest` above.
 - `smtpload` — `SMTPClient`: scriptable multithreaded SMTP load generator
   - Script commands include `connect [tls]` (SMTPS), `ehlo`, `lhlo`, `starttls`, `auth`, `xclient`, `from`, `rcpt`, `vrfy`, `data`, `attach`, `mime`, `end`, `rset` and `quit`.
   - `-d` disables BDAT (`chunking(false)`); `-p` pipelines each transaction.
@@ -48,5 +49,6 @@ Sample, unit and load-test programs for `lib/`.
   - `./uhttpd [-p port] [-s]` runs in the console (default port 8080; `-p` overrides `httpd.http.host`).
   - `-s` serves HTTPS with a self-signed cert, or set `httpd.http.tls.*` keys.
   - On Unix it is an `MPHTTPServer`: `httpd.worker.count` > 1 forks prefork workers; it adds `/check`, `/metrics`, `/timing`, `/version`, `GET /pid` and POST replies with the body size and checksum.
-  - Local clients can send file or shared-memory POST headers.
+  - Local clients can send file or shared-memory POST headers unless `http.shm` is false.
+- `httptest -m uhttpd` — `MPHTTPTest` (Unix): 2 prefork workers recycle after `worker.maxrequests`, `X-File` POST works, and `http.shm = false` returns 403.
 - `uvechotest` — libuv echo with the `echotest` CLI for comparison; built only if libuv is found.

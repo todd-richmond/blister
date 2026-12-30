@@ -327,7 +327,7 @@ bool DLLibrary::open(const tchar *dll) {
 #endif
 
     hdl = dlopen(dll, RTLD_LAZY | RTLD_GLOBAL);
-    if (!hdl && dll && !file.contains(ext)) {
+    if (!hdl && dll && !file.ends_with(ext)) {
 	file += ext;
 	hdl = dlopen(file.c_str(), RTLD_LAZY | RTLD_GLOBAL);
     }
@@ -386,8 +386,17 @@ ullong Processor::affinity(void) {
 #ifdef _WIN32
     DWORD_PTR pmask, smask;
 
-    if (GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask))
+    if (GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask)) {
+	// no thread getter: swap in the process mask to read, then restore
+	const HANDLE hdl = GetCurrentThread();
+	const DWORD_PTR tmask = SetThreadAffinityMask(hdl, pmask);
+
 	mask = pmask;
+	if (tmask) {
+	    SetThreadAffinityMask(hdl, tmask);
+	    mask = tmask;
+	}
+    }
 #elif defined(__linux__)
     cpu_set_t cset;
 
@@ -404,7 +413,7 @@ ullong Processor::affinity(void) {
 
 bool Processor::affinity(ullong mask) {
 #ifdef _WIN32
-    return SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)mask) != 0;
+    return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)mask) != 0;
 #elif defined(__linux__)
     cpu_set_t cset;
 
@@ -491,7 +500,7 @@ void Thread::clear(void) {
 // enter locked: after clear() only the OS thread's exit remains to wait for
 void Thread::reap(void) {
 #ifndef _WIN32
-    if (hdl && main && getId() == NOID) {
+    if (hdl && main && !joining && getId() == NOID) {
 	(void)pthread_join(hdl, nullptr);
 	hdl = 0;
     }

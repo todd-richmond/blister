@@ -175,6 +175,41 @@ static int classtests(int &tests) {
 	    fail(T("FAIL: Config set and erase"));
     }
     {
+	Config a, b;
+	tostringstream os;
+
+	a.set(T("dir"), T("C:\\logs\\")).set(T("next"), T("n"));
+	a.write(os, false);
+
+	tistringstream is(os.str());
+
+	tests++;
+	if (!b.read(is) || b.get(T("dir")) != T("C:\\logs\\") ||
+	    b.get(T("next")) != T("n"))
+	    fail(T("FAIL: Config trailing backslash round trip"));
+    }
+    {
+	Config a;
+	tistringstream is(T("a=ON\nb=oN\nc=off\nd=o\n"));
+
+	tests++;
+	if (!a.read(is) || !a.get(T("a"), false) || !a.get(T("b"), false) ||
+	    a.get(T("c"), true) || a.get(T("d"), true))
+	    fail(T("FAIL: Config on"));
+    }
+    {
+	Config a;
+#ifdef _UNICODE
+	tistringstream is(T("\xFEFF[s]\nk=v\n"));
+#else
+	tistringstream is("\xEF\xBB\xBF[s]\nk=v\n");
+#endif
+
+	tests++;
+	if (!a.read(is) || a.get(T("k"), T(""), T("s")) != T("v"))
+	    fail(T("FAIL: Config BOM"));
+    }
+    {
 	Config a(nullptr, true), b(nullptr, true);
 
 	a.setv(T("x"), T("1"), T("y"), T("2"));
@@ -807,6 +842,57 @@ WARN_POP()
 	tests++;
 	if (!cache.get(key, sizeof (key) - 1))
 	    fail(T("FAIL: LRU cache concurrent expiration change"));
+    }
+    {
+	tcout << T("Testing concurrent Thread waits...\n");
+	bool ok = true;
+
+	for (int i = 0; i < 50; ++i) {
+	    auto nap = [] { msleep(1); };
+	    Thread t, waiter, poller;
+	    auto wait = [&t] { (void)t.wait(); };
+	    auto poll = [&t] {
+		while (!t.wait(0))
+		    this_thread::yield();
+	    };
+
+	    (void)spawn(t, nap);
+	    (void)spawn(waiter, wait);
+	    (void)spawn(poller, poll);
+	    ok = waiter.wait() && poller.wait() && ok;
+	}
+	tests++;
+	if (!ok)
+	    fail(T("FAIL: concurrent Thread wait"));
+    }
+    {
+	tcout << T("Testing LifoSemaphore timeouts racing releases...\n");
+	static constexpr uint Releases = 20000;
+	LifoSemaphore sem;
+	atomic<uint> got = 0, unused = 0;
+	atomic done = false;
+	auto take = [&] {
+	    while (!done.load()) {
+		if (sem.try_acquire_for(1))
+		    ++got;
+	    }
+	};
+	auto give = [&] {
+	    for (uint u = 0; u < Releases; ++u)
+		unused += sem.release();
+	    done.store(true);
+	};
+	Thread takers[4], giver;
+
+	for (Thread &t : takers)
+	    (void)spawn(t, take);
+	(void)spawn(giver, give);
+	(void)giver.wait();
+	for (Thread &t : takers)
+	    (void)t.wait();
+	tests++;
+	if (got.load() + unused.load() != Releases || sem.waiting())
+	    fail(T("FAIL: LifoSemaphore release accounting"));
     }
     {
 	tcout << T("Testing resource pool shrink synchronization...\n");

@@ -979,7 +979,7 @@ bool Dispatcher::start(uint mthreads, uint stack) {
     stacksz = stack ? stack : 128 * 1024;
     if (ThreadGroup::start(mthreads ? 64 * 1024 : stacksz)) {
 	while (shutdown && getMainThread().getState() == Running)
-	    msleep(20);
+	    msleep(1);
     }
     return !shutdown;
 }
@@ -1765,12 +1765,6 @@ bool DispatchListenSocket::listen(const Sockaddr &sa, bool reuse, int queue,
     else
 	callback(cb);
     return true;
-}
-
-DispatchListenSocket::DispatchListenSocket(Dispatcher &d, const Sockaddr &sa,
-    int type, bool reuse, int qlen, DispatchObjCB cb): DispatchSocket(d, type) {
-    // not accepting yet: subclass must call acceptable(nullptr, DSP_NEVER)
-    (void)listen(sa, reuse, qlen, cb, false);
 }
 
 void DispatchListenSocket::connection() {

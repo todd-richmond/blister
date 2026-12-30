@@ -217,8 +217,6 @@ public:
     }
     bool write(tostream &os) const { return write(os, iniformat()); }
     bool write(tostream &os, bool ini) const;
-    void lock(void) { lck.lock(); }
-    void unlock(void) { lck.unlock(); }
 
 protected:
     // dir resolves relative #include paths
@@ -231,6 +229,8 @@ protected:
     }
     static bool open_file(const tstring &file, tifstream &is,
 	unique_ptr<tchar[]> &fbuf, ulong &sz);
+
+    mutable SpinRWLock lck;
 
 private:
     // key is stored after val
@@ -260,7 +260,6 @@ private:
     static constexpr uint KEYSZ = 256;
 
     kvmap amap;
-    mutable SpinRWLock lck;
     tstring pre;
     strhash_t sum = 0;
     const bool ck;
@@ -305,7 +304,8 @@ private:
     static bool tobool(const tchar *s, size_t) {
 	const tchar c = (tchar)(*s | 0x20);
 
-	return c == 't' || c == 'y' || *s == '1';
+	return c == 't' || c == 'y' || *s == '1' || (c == 'o' && (s[1] | 0x20) ==
+	    'n');
     }
     static void trim(tstring_view &str);
 };
@@ -322,11 +322,15 @@ public:
     using Config::readunscoped;
     bool readunscoped(const tchar *file);
     using Config::write;
-    bool write(void) const { return write(nullptr, iniformat()); }
-    bool write(const tchar *file, bool ini = false) const;
+    bool write(const tchar *file = nullptr) const {
+	return write(file, iniformat());
+    }
+    bool write(const tchar *file, bool ini) const;
 
 private:
     tstring path;
+
+    tstring setpath(const tchar *file);
 };
 
 #endif // Config_h

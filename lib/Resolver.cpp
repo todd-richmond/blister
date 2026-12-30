@@ -507,10 +507,10 @@ void Resolver::SysConfig::options(string_view list) {
     split(list, " \t", [this](string_view tok) {
 	const size_t c = tok.find(':');
 	uint v = 0;
+	const bool num = c != tok.npos && from_chars(tok.data() + c + 1,
+	    tok.data() + tok.size(), v).ec == errc{};
 
-	if (c != tok.npos)
-	    from_chars(tok.data() + c + 1, tok.data() + tok.size(), v);
-	if (tok.starts_with("ndots:"))		// 0 is valid
+	if (num && tok.starts_with("ndots:"))	// 0 is valid
 	    ndots = min(v, 15U);
 	else if (v && tok.starts_with("timeout:"))
 	    timeout = min(v, 30U);
@@ -672,7 +672,7 @@ private:
 	    return a.due <=> b.due;
 	}
 
-	usec_t due;
+	usec_t due, first;			// first tells a reused id apart
 	ushort id;
 	uint sent;
     };
@@ -1261,8 +1261,10 @@ void Resolver::Mux::refresh(const SysConfig &sys) {
     maxtime = max((usec_t)(tmo * 1000000.0), 2 * retransmit);
     socks = max(tcp ? cfg.get(T("tcpsockets"), 1U, sect) :
 	cfg.get(T("udpsockets"), 1U, sect), 1U);
-    for (const auto &c : conns)
+    for (const auto &c : conns) {
 	c->active = false;
+	c->noedns = false;
+    }
     for (const Sockaddr &sa : sys.servers) {
 	const auto it = ranges::find_if(conns, [&](const auto &c) {
 	    return c->addr == sa;
@@ -1653,7 +1655,8 @@ void Resolver::Mux::onTimeout(void) {
     while (!retries.empty()) {
 	const Retry r = retries.top();
 	const auto it = pending.find(r.id);
-	const bool live = it != pending.end() && it->second.sent == r.sent;
+	const bool live = it != pending.end() && it->second.sent == r.sent &&
+	    it->second.first == r.first;
 	int rv = ETIMEDOUT;
 
 	if (live && r.due > now)
@@ -1690,7 +1693,8 @@ Resolver::Mux::Conn *Resolver::Mux::pick(MuxReq &req, usec_t now, int &err) {
     const auto stale = [this](const Retry &r) {
 	const auto it = pending.find(r.id);
 
-	return it == pending.end() || it->second.sent != r.sent;
+	return it == pending.end() || it->second.sent != r.sent ||
+	    it->second.first != r.first;
     };
     Conn *lru = nullptr, *pick = nullptr;
     double total = 0.0;
@@ -1737,7 +1741,7 @@ Resolver::Mux::Conn *Resolver::Mux::pick(MuxReq &req, usec_t now, int &err) {
     round = (req.sent - 1) / nservers;
     wait = round ? max((retransmit << min(round, 8U)) / nservers,
 	(usec_t)100000) : retransmit;
-    retries.push({now + wait, req.q.id(), req.sent});
+    retries.push({now + wait, req.first, req.q.id(), req.sent});
     if (!armed || now + wait < armed) {
 	armed = now + wait;
 	timeout(onTimeout, (ulong)((wait + 999) / 1000));

@@ -29,6 +29,8 @@ static constexpr size_t MaxHdrs = size_t{64} * 1024;	// status + header bytes
 static constexpr size_t MaxPipeline = 16;
 static constexpr ulong MaxKeep = 64UL * 1024;		// reused response buf
 
+static atomic<uint> genseq;
+
 static constexpr auto hex_lut = [] {
     array<uchar, 256> t{};
 
@@ -237,7 +239,19 @@ template<class C> size_t URL::decode(C *str, bool plus) {
     return (size_t)(d - str);
 }
 
+#ifdef UNICODE
+// escape() percent-encodes UTF-8 bytes so decode them as bytes
+size_t URL::unescape(tchar *str, bool plus) {
+    string s(wchartoastring(str));
+    const tstring w(astringtotstring(string_view(s.data(), decode(s.data(),
+	plus))));
+
+    memcpy(str, w.c_str(), (w.size() + 1) * sizeof (tchar));
+    return w.size();
+}
+#else
 size_t URL::unescape(tchar *str, bool plus) { return decode(str, plus); }
+#endif
 
 #ifdef UNICODE
 // narrow server data must not round trip through a wide conversion
@@ -1281,7 +1295,7 @@ bool AsyncHTTPClient::Request::prepare(DispatchCallback cb, AsyncHTTPClient &c,
     client = &c;
     datap = data;
     attempts = 0;
-    ++gen;
+    gen = ++genseq;
     dialfail = uncertain = false;
     written = 0;
     reset();
@@ -1952,8 +1966,8 @@ time_t parse_date(const tchar *hdr, int adjhr, int adjmin) {
 	    ++p;
 	}
     }
-    if (!day || !mon || year < 0 || year > 9999 || hour > 23 || min > 59 ||
-	sec > 60)
+    if (!day || day > 31 || !mon || year < 0 || year > 9999 || hour > 23 ||
+	min > 59 || sec > 60)
 	return 0;
 
     namespace chr = std::chrono;

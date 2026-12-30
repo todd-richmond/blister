@@ -232,6 +232,9 @@ bool Config::parse(tistream &is, tstring_view dir, bool unscoped, uint depth) {
 #ifdef _UNICODE
     if (is.peek() == L'\xFEFF')
 	is.get();
+#else
+    if (is.peek() == 0xEF)	// UTF-8 BOM, skipped unverified
+	is.ignore(3);
 #endif
     line.reserve(240);
     while (getline(is, line)) {
@@ -480,7 +483,7 @@ bool Config::write(tostream &os, bool inistyle) const {
 	if (kv->quote)
 	    os << kv->quote << kv->val << kv->quote;
 	else if (kv->vlen && (istspace(kv->val[0]) ||
-	    istspace(kv->val[kv->vlen - 1])))
+	    istspace(kv->val[kv->vlen - 1]) || kv->val[kv->vlen - 1] == '\\'))
 	    os << '"' << kv->val << '"';
 	else
 	    os << kv->val;
@@ -496,25 +499,31 @@ ConfigFile::ConfigFile(const tchar *file, const tchar *_pre, bool cksum):
 	read(file, _pre);
 }
 
+tstring ConfigFile::setpath(const tchar *file) {
+    SpinWLocker lkr(lck);
+
+    if (file)
+	path = file;
+    return path;
+}
+
 bool ConfigFile::read(const tchar *file, const tchar *_pre, bool app) {
     unique_ptr<tchar[]> fbuf;
     tifstream is;
     ulong sz;
+    const tstring p = setpath(file);
 
-    if (file)
-	path = file;
-    return open_file(path, is, fbuf, sz) && load(is, _pre, app, sz,
-	dirname(path));
+    return open_file(p, is, fbuf, sz) && load(is, _pre, app, sz, dirname(p));
 }
 
 bool ConfigFile::readunscoped(const tchar *file) {
     unique_ptr<tchar[]> fbuf;
     tifstream is;
     ulong sz;
+    const tstring p = setpath(file);
 
-    path = file;
-    return open_file(path, is, fbuf, sz) && load(is, T(""), false, sz,
-	dirname(path), true);
+    return open_file(p, is, fbuf, sz) && load(is, T(""), false, sz, dirname(p),
+	true);
 }
 
 bool ConfigFile::write(const tchar *file, bool inistyle) const {
@@ -529,14 +538,22 @@ bool ConfigFile::write(const tchar *file, bool inistyle) const {
 	os.close();
 	return ok && !os.fail();
     }
-    if (path.empty()) {
+
+    tstring p;
+
+    {
+	SpinRLocker lkr(lck);
+
+	p = path;
+    }
+    if (p.empty()) {
 	errno = ENOENT;
 	return false;
     }
 
-    tstring dir = path + T(".tmp.XXXXXX");
+    tstring dir = p + T(".tmp.XXXXXX");
     struct stat orig;
-    const bool exists = !tlstat(path.c_str(), &orig);
+    const bool exists = !tlstat(p.c_str(), &orig);
     bool ok;
 
     if (!exists && errno != ENOENT)
@@ -571,7 +588,8 @@ bool ConfigFile::write(const tchar *file, bool inistyle) const {
 	    ok = (!exists || (!fstat(fd, &created) &&
 		((orig.st_uid == created.st_uid && orig.st_gid == created.st_gid) ||
 		!fchown(fd, orig.st_uid, orig.st_gid)))) &&
-		!fchmod(fd, exists ? orig.st_mode & 0777 : 0600);
+		!fchmod(fd, exists ? orig.st_mode & 0777 : 0600) &&
+		!fsync(fd);
 	    const int err = errno;
 
 	    if (close(fd) && ok)
@@ -582,7 +600,7 @@ bool ConfigFile::write(const tchar *file, bool inistyle) const {
     }
 #endif
     if (ok)
-	ok = !trename(out.c_str(), path.c_str());
+	ok = !trename(out.c_str(), p.c_str());
 
     const int err = errno;
 

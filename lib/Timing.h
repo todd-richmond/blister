@@ -128,7 +128,6 @@ private:
 	alignas(64) strhash_t hash;
 	atomic<uint64_t> tot = 0;
 	atomic<uint64_t> cnts[TIMINGSLOTS]{};
-	Stats *flist = nullptr;
 	uint klen;
 	tchar key[];
 

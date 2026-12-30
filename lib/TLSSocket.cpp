@@ -1008,7 +1008,9 @@ public:
 
     tstring errstr(void) const override { return tlserr; }
     long handshake(const Socket &s) override;
+    bool ktls(void) const override { return ktlstx; }
     ssize_t read(const Socket &s, void *buf, ulong len) override;
+    ssize_t sendfile(const Socket &s, int fd, off_t *off, size_t len) override;
     static bool setfd(SSL *ssl, int fd);
     // one-way close_notify: don't wait for the peer's
     void shutdown(void) override {
@@ -1055,7 +1057,7 @@ private:
     static int sockwrite(BIO *b, const char *buf, size_t len, size_t *done);
 
     uint flags = 0;
-    bool ktlsrx = false;
+    bool ktlsrx = false, ktlstx = false;
     tstring tlserr;
 };
 
@@ -1097,6 +1099,7 @@ long TLSLayer::handshake(const Socket &s) {
 	flags = 0;
 	ktlsrx = BIO_ctrl(SSL_get_rbio(ssl), BIO_CTRL_GET_KTLS_RECV, 0,
 	    nullptr) > 0;
+	ktlstx = BIO_get_ktls_send(SSL_get_wbio(ssl));
 	return 1;
     }
     return fail(s, ret, Op::Handshake);
@@ -1125,6 +1128,18 @@ ssize_t TLSLayer::read(const Socket &s, void *buf, ulong len) {
 	return (ssize_t)in;
     }
     return fail(s, 0, Op::Read);
+}
+
+ssize_t TLSLayer::sendfile(const Socket &s, int fd, off_t *off, size_t len) {
+    clearerrors();
+
+    const ossl_ssize_t n = SSL_sendfile(ssl, fd, *off, len, 0);
+
+    if (n < 0)
+	return fail(s, (int)n, Op::Write);
+    flags &= ~WriteReads;
+    *off += n;
+    return n;
 }
 
 long TLSLayer::send(const Socket &s, const void *buf, ulong len) {
@@ -1600,8 +1615,8 @@ bool HTTPTLSServer::check(const Sockaddr &addr, uint msec, tstring &err) {
 	    err = T("TLS client unavailable");
 	    return false;
 	}
-	hc.tls(true);
     }
+    hc.tls(tls);
     // the TLS handshake in connect() uses the I/O timeouts too
     hc.timeout(msec, msec);
     if (!hc.connect(addr, false, msec)) {

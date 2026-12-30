@@ -509,9 +509,6 @@ public:
 class BLISTER DispatchListenSocket: public DispatchSocket {
 public:
     using DispatchSocket::DispatchSocket;
-    DispatchListenSocket(Dispatcher &d, const Sockaddr &addr,
-	int type = SOCK_STREAM, bool reuse = true, int backlog = SOCK_BACKLOG,
-	DispatchObjCB cb = connection);
 
     const Sockaddr &address(void) const { return addr; }
     [[nodiscard]] bool listen(const Sockaddr &addr, bool reuse = true, int

@@ -183,6 +183,8 @@ public:
 	// counter increment, gauge delta or distribution observation
 	template<arithmetic T> void add(T val) {
 	    if (type == PrometheusWriter::Counter) {
+		if (!(val > 0))		// negative would wrap or lower it
+		    return;
 		if constexpr (floating_point<T>)
 		    sum.fetch_add(val, memory_order_relaxed);
 		else

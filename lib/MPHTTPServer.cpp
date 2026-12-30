@@ -103,7 +103,8 @@ void ShMemHTTPSocket::post(void) {
 	Sockaddr peer;
 
 	// both map local resources into this process
-	if (!peername(peer) || !peer.localhost()) {
+	if (!mpdspr().config().get(T("shm"), true, section()) ||
+	    !peername(peer) || !peer.localhost()) {
 	    error(403);
 	    return;
 	}
@@ -418,7 +419,7 @@ bool MPHTTPDaemon::check(Status, tstring &err) {
     const Sockaddr *sa = dspr.address();
 
     return !sa || HTTPTLSServer::check(*sa, cfg.get(T("watch.checkwait"),
-	60U) * 1000, err);
+	10U) * 1000, err);
 }
 
 void MPHTTPDaemon::onPause(void) {

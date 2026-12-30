@@ -23,7 +23,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #ifndef _WIN32
-#include <sys/mman.h>
+#ifdef __linux__
+#include <sys/sendfile.h>
+#endif
 #endif
 #include "HTTPClient.h"
 #include "HTTPServer.h"
@@ -35,7 +37,7 @@ static constexpr ulong MaxHdrs = 64UL * 1024;	// request + header bytes
 static constexpr size_t MaxHdrCount = 100;
 static constexpr ulong MaxBody = 256UL * 1024 * 1024;
 static constexpr ulong MaxChunkLine = 1024;
-static constexpr ulong MaxRead = 64UL * 1024;	// larger files are mmapped
+static constexpr ulong MaxRead = 64UL * 1024;	// larger files stream
 static constexpr char CRLF[] = "\r\n";
 
 bool HTTPServerSocket::date;
@@ -153,21 +155,60 @@ HTTPServerSocket::HTTPServerSocket(Dispatcher &d, const Socket &sock):
 HTTPServerSocket::~HTTPServerSocket(void) {
     stats.conns.fetch_sub(1, memory_order_relaxed);
     free(data);
-    unmap();
+    fileclose();
     if (postdatasz)
 	delete [] postdata;
 }
 
-void HTTPServerSocket::unmap(void) {
+void HTTPServerSocket::fileclose(void) {
     fbuf.reset();
-    if (fmap) {
-#ifdef _WIN32
-	UnmapViewOfFile(fmap);
-#else
-	munmap(fmap, fmapsz);
-#endif
-	fmap = nullptr;
+    if (ffd != -1) {
+	::close(ffd);
+	ffd = -1;
     }
+    fleft = 0;
+}
+
+// plain sockets, and TLS with kernel TLS, send files without a user space copy
+bool HTTPServerSocket::filedirect(void) const {
+#ifdef __linux__
+    const SocketLayer *l = layer();
+
+    return !l || l->ktls();
+#else
+    return false;
+#endif
+}
+
+// 1: iov refilled, 2: sent by sendfile(), 0: would block, -1: error
+int HTTPServerSocket::filenext(void) {
+#ifdef __linux__
+    if (filedirect()) {
+	SocketLayer *l = layer();
+
+	while (fleft) {
+	    const size_t cnt = (size_t)min(fleft, 1UL << 30);
+	    const ssize_t n = l ? l->sendfile(*this, ffd, &foff, cnt) :
+		::sendfile(fd(), ffd, &foff, cnt);
+
+	    if (n > 0)
+		fleft -= (ulong)n;
+	    else if (n < 0 && (l ? blocked() : errno == EAGAIN))
+		return 0;
+	    else if (n == 0 || !(l ? interrupted() : errno == EINTR))
+		return -1;			// 0: the file shrank
+	}
+	return 2;
+    }
+#endif
+    const ulong n = min(fleft, MaxRead);
+
+    if (!readfull(ffd, fbuf.get(), n))
+	return -1;
+    iov[2].iov_base = fbuf.get();
+    iov[2].iov_len = (iovlen_t)n;
+    fleft -= n;
+    return 1;
 }
 
 void HTTPServerSocket::postdata_grow(DispatchObjCB cb, ulong keepsize, ulong
@@ -185,7 +226,8 @@ void HTTPServerSocket::readhdrs() {
     uint in;
     uint room = (uint)(sz - datasz);
 
-    if (error()) {
+    // a slow drip must not hold the connection past a total time
+    if (error() || (hstart && uticks() - hstart > (usec_t)rto * 4000)) {
 	disconnect();
 	return;
     }
@@ -218,6 +260,8 @@ void HTTPServerSocket::readhdrs() {
 	disconnect();
 	return;
     }
+    if (in && !hstart)
+	hstart = uticks();
     if (datasz + in > 3) {
 	ulong oldsz = datasz;
 
@@ -670,11 +714,13 @@ void HTTPServerSocket::send(void) {
 	nodelay(true);
 	nagleon = false;
     }
-    out = writev(iov, 3);
-    if (out != -1) {
+    for (;;) {
 	bool more = false;
-	size_t left = (size_t)out;
+	size_t left;
 
+	if ((out = writev(iov, 3)) == -1)
+	    break;
+	left = (size_t)out;
 	for (auto &v : iov) {
 	    const size_t n = min<size_t>(left, v.iov_len);
 
@@ -688,8 +734,16 @@ void HTTPServerSocket::send(void) {
 	    writeable(send, wto);
 	    return;
 	}
+	if (!fleft)
+	    break;
+	if ((out = filenext()) == 0) {
+	    writeable(send, wto);
+	    return;
+	}
+	if (out != 1)
+	    break;
     }
-    unmap();
+    fileclose();
     if (ka && out != -1) {
 	// own body buffer may hold pipelined bytes read past a chunked body
 	datasz = postdatasz ? postin - postsz : datasz - postsz -
@@ -702,6 +756,7 @@ void HTTPServerSocket::send(void) {
 
 void HTTPServerSocket::senddone() {
     _status = 0;
+    hstart = datasz ? uticks() : 0;
     postdata[postsz] = savechar;
     if (postdatasz) {
 	// move pipelined bytes from the body buffer to the header buffer
@@ -761,17 +816,17 @@ void HTTPServerSocket::reply(const char *p, ulong len) {
     iov[1].iov_base = (char *)body.data();	// NOSONAR
     iov[1].iov_len = nobody ? 0 : (iovlen_t)body.size();
     iov[2].iov_base = (char *)p;		// NOSONAR
-    iov[2].iov_len = nobody ? 0 : (iovlen_t)len;
+    iov[2].iov_len = nobody ? 0 : (iovlen_t)(len - fleft);
     // an early error may leave the body unread
     stats.requests.record(_status, elapsed, min(postin, postsz),
-	(ullong)iov[1].iov_len + iov[2].iov_len);
+	nobody ? 0 : (ullong)body.size() + len);
     memcpy(key, "http::", 6);
     // Timing keeps every key forever: only 2xx API replies use a path prefix
     if (_status >= 200 && _status < 300) {
 	const string_view res(staticfile ? "file" : resource(path));
 	auto put = [&k, last](char c) {
 	    if (k < last)
-		*k++ = c;
+		*k++ = (uchar)c > ' ' && (uchar)c < 0x7f ? c : '_';
 	};
 
 	for (const char *s = cmd; *s; s++)
@@ -801,40 +856,30 @@ void HTTPServerSocket::reply(const char *p, ulong len) {
 }
 
 void HTTPServerSocket::reply(int fd, ulong len) {
-    if (len <= MaxRead) {
-	fbuf = make_unique_for_overwrite<char[]>(len);
-	if (!readfull(fd, fbuf.get(), len))
-	    error(500);
-	else
-	    reply(fbuf.get(), len);
-	return;
-    }
-#ifdef _WIN32
-    HANDLE hdl;
+    const ulong n = min(len, MaxRead);
 
-    if ((hdl = CreateFileMapping((HANDLE)(ullong)fd, NULL, PAGE_READONLY, 0,
-	(DWORD)len, NULL)) == nullptr) {
-	error(500);
+#ifdef __linux__
+    if (len > MaxRead && filedirect()) {	// sendfile() in send()
+	ffd = fd;
+	fleft = len;
+	foff = 0;
+	reply(nullptr, len);
 	return;
     }
-    if ((fmap = (char *)MapViewOfFile(hdl, FILE_MAP_READ, 0, 0, len)) ==
-	nullptr) {
-	CloseHandle(hdl);
-	error(500);
-	return;
-    }
-    CloseHandle(hdl);
-#else
-    void *p = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-
-    if (p == MAP_FAILED) {
-	error(500);
-	return;
-    }
-    fmap = (char *)p;
 #endif
-    fmapsz = len;
-    reply(fmap, len);
+    fbuf = make_unique_for_overwrite<char[]>(n);
+    if (!readfull(fd, fbuf.get(), n)) {
+	::close(fd);
+	error(500);
+	return;
+    }
+    if (len > n) {
+	ffd = fd;
+	fleft = len - n;
+    } else {
+	::close(fd);
+    }
+    reply(fbuf.get(), len);
 }
 
 void HTTPServerSocket::sendmetrics(bool close) {
@@ -1012,11 +1057,12 @@ void HTTPServerSocket::get(bool head) {
     }
 #endif
     status(sts, mimetype(ext), statbuf.st_mtime);
-    if (sts == 200 && !head)
+    if (sts == 200 && !head) {
 	reply(fd, (ulong)statbuf.st_size);
-    else
-	reply(nullptr, sts == 200 ? (ulong)statbuf.st_size : 0);
+	return;
+    }
     ::close(fd);
+    reply(nullptr, sts == 200 ? (ulong)statbuf.st_size : 0);
 }
 
 string_view HTTPServerSocket::mimetype(const char *ext) const {

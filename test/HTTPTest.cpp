@@ -16,9 +16,14 @@
  */
 
 #include "stdapi.h"
+#include <filesystem>
 #include <fstream>
+#include <set>
 #include <source_location>
 #include <signal.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 #include "ClientPool.h"
 #include "Config.h"
 #include "Dispatch.h"
@@ -997,6 +1002,8 @@ static void promtest(void) {
 
     cntrs.add("hits", 3);
     cntrs.series("hits").add(2U);
+    cntrs.add("hits", -1);			// counters never decrease
+    cntrs.add("hits", -0.5);
     cntrs.add("bytes", 1);
     cntrs.add("bytes", 0.5);
     gauges.set("temp", 21.5);
@@ -1054,6 +1061,139 @@ static void promtest(void) {
 	PrometheusMetrics::sizelabel(32ULL << 10).value == "0-32Kb" &&
 	PrometheusMetrics::sizelabel((32ULL << 10) + 1).value == "32Kb-128Kb");
 }
+
+#ifndef _WIN32
+// Self-signed localhost/127.0.0.1 certificate (EC P-256, expires 2126)
+static const char TESTCERT[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBmzCCAUGgAwIBAgIUYiNYvOdF7Q8Rxlc3wLqZFCo04rgwCgYIKoZIzj0EAwIw\n"
+    "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyOTIyMDkxNloYDzIxMjYxMjA1\n"
+    "MjIwOTE2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\n"
+    "PQMBBwNCAASRVL862V897RHfQgUQYT88i2OHGPDEbsNoiypYJHaxiLbsNSu1MOS7\n"
+    "uc1mxJIxm7WyYigLw8Te7UWTbXGUxzHvo28wbTAdBgNVHQ4EFgQUtH7DWwBOlAQb\n"
+    "V0hw+TcaTn81wM0wHwYDVR0jBBgwFoAUtH7DWwBOlAQbV0hw+TcaTn81wM0wGgYD\n"
+    "VR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZI\n"
+    "zj0EAwIDSAAwRQIhANUQ7taStigQw8x5TtO9qevUiPQi4YIuzWY09UJZd9HhAiAU\n"
+    "QsnK+5R9umSAmv2gPrs2uXzAvhKu25WzsCkIVVi6mw==\n"
+    "-----END CERTIFICATE-----\n";
+static const char TESTKEY[] =
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3u12aHN16PZWEtY8\n"
+    "tMPpvm2TcOQxEXIlntvqoyTI2yqhRANCAASRVL862V897RHfQgUQYT88i2OHGPDE\n"
+    "bsNoiypYJHaxiLbsNSu1MOS7uc1mxJIxm7WyYigLw8Te7UWTbXGUxzHv\n"
+    "-----END PRIVATE KEY-----\n";
+
+// Certificate verification: trusted only via tls.cacertfile, name must match
+static void verifytest(const Sockaddr &bound) {
+    const tstring crt(T("httptest.crt")), key(T("httptest.key"));
+    Config cfg;
+    tstring err;
+    TLSContext trust(false), none(false);
+
+    ofstream(crt.c_str()) << TESTCERT;
+    ofstream(key.c_str()) << TESTKEY;
+    cfg.set(T("tls.enable"), true, T("srv"));
+    cfg.set(T("tls.certfile"), crt.c_str(), T("srv"));
+    cfg.set(T("tls.keyfile"), key.c_str(), T("srv"));
+    cfg.set(T("tls.cacertfile"), crt.c_str(), T("trust"));
+    check(HTTPTLSServer::tlsctx.init(cfg, T("srv"), err) &&
+	trust.init(cfg, T("trust"), err) && none.init(cfg, T("none"), err));
+
+    const auto dial = [&](TLSContext &ctx, const tchar *name) {
+	HTTPTLSClient hc(ctx);
+	Sockaddr sa(bound);
+
+	sa.requestedhost(name);
+	hc.tls(true);
+	hc.timeout(5000, 5000);
+	return hc.connect(sa, false, 5000);
+    };
+
+    check(dial(trust, T("localhost")));
+    check(dial(trust, T("127.0.0.1")));
+    check(!dial(trust, T("wrong.test")));
+    check(!dial(none, T("localhost")));
+    (void)tunlink(crt.c_str());
+    (void)tunlink(key.c_str());
+}
+#endif
+
+#ifndef _WIN32
+// prefork workers recycle after worker.maxrequests; X-File POST obeys http.shm
+static void mptest(const char *uhttpd) {
+    const char *tmp = getenv("TMPDIR");
+    string dir(string(tmp ? tmp : "/tmp") + "/mphttptest.XXXXXX");
+    const int before = fails;
+    set<string> pids;
+    const ushort port = (ushort)(20000 + getpid() % 20000);
+    const Sockaddr sa(T("127.0.0.1"), port);
+
+    if (!mkdtemp(dir.data())) {
+	++fails;
+	return;
+    }
+    ofstream(dir + "/f") << "abc";
+
+    const auto start = [&](const char *extra) {
+	HTTPClient hc;
+	pid_t pid;
+
+	ofstream(dir + "/httpd.cfg") << "[http]\nhost = 127.0.0.1:" << port <<
+	    '\n' << extra << "\n[worker]\ncount = 2\nmaxrequests = 10\n"
+	    "[watch]\ninterval = 1\n";
+	if ((pid = fork()) == 0) {
+	    const int fd = open((dir + "/log").c_str(), O_WRONLY | O_CREAT |
+		O_TRUNC, 0644);
+
+	    dup2(fd, 1);
+	    dup2(fd, 2);
+	    execl(uhttpd, uhttpd, "--installdir", dir.c_str(), "--lockfile",
+		(dir + "/httpd.pid").c_str(), (char *)nullptr);
+	    _exit(127);
+	}
+	for (int i = 0; i < 50; ++i) {
+	    if (hc.connect(sa, false, 1000) && hc.get(T("/check")) &&
+		hc.status() == 200)
+		break;
+	    msleep(100);
+	}
+	msleep(300);			// let the watcher see the workers serving
+	return pid;
+    };
+    const auto post = [&](uint &status) {
+	HTTPClient hc;
+
+	hc.timeout(5000, 5000);
+	hc.header("X-File", dir + "/f");
+	check(hc.connect(sa, false, 5000) && hc.post(T("/post"), "", 0));
+	status = hc.status();
+	return string(hc.data(), hc.size());
+    };
+    const auto stop = [](pid_t pid) {
+	kill(pid, SIGTERM);
+	waitpid(pid, nullptr, 0);
+    };
+    uint status;
+    pid_t pid = start("");
+
+    for (int i = 0; i < 25; ++i) {
+	HTTPClient hc;
+
+	if (hc.connect(sa, false, 5000) && hc.get(T("/pid")))
+	    pids.insert(string(hc.data(), hc.size()));
+    }
+    check(pids.size() >= 3);
+    check(post(status) == dir + "/f 3 294" && status == 200);
+    stop(pid);
+    pid = start("shm = false");
+    (void)post(status);
+    check(status == 403);
+    stop(pid);
+    if (fails != before)
+	tcerr << ifstream(dir + "/log").rdbuf();
+    filesystem::remove_all(dir);
+}
+#endif
 
 // Resolver names, IDN A-labels in Host and https URLs defaulting to TLS
 static int unit(HTTPTest &ht, Config &cfg) {
@@ -1127,6 +1267,9 @@ static int unit(HTTPTest &ht, Config &cfg) {
 	cfg.set(T("tls.enable"), true, T("pool"));
 	pooltest<AsyncHTTPTLSClient, HTTPTLSClient>(ht, cfg, bound, 4);
 	proxytest(ht, cfg, res, kept, bound, true);
+#ifndef _WIN32
+	verifytest(bound);
+#endif
     }
     kept.clear();
     ht.stop();
@@ -1169,6 +1312,11 @@ int tmain(int argc, const tchar * const argv[]) {
 	    host = argv[++i];
 	} else if (!tstricmp(argv[i], T("-l")) && i + 1 < argc) {
 	    loops = atoi<llong>(argv[++i]);
+#ifndef _WIN32
+	} else if (!tstricmp(argv[i], T("-m")) && i + 1 < argc) {
+	    mptest(argv[++i]);
+	    return fails != 0;
+#endif
 	} else if (!tstricmp(argv[i], T("-p")) && i + 1 < argc) {
 	    threads = (uint)tstrtoul(argv[++i], nullptr, 10);
 	} else if (!tstricmp(argv[i], T("-s"))) {
@@ -1195,6 +1343,7 @@ int tmain(int argc, const tchar * const argv[]) {
 		T("\t[-h host[:port]]\n")
 		T("\t[-e clients]\n")
 		T("\t[-l loops]\n")
+		T("\t[-m uhttpd]\t\tprefork server test (Unix)\n")
 		T("\t[-p threads]\n")
 		T("\t[-s]\n")
 		T("\t[-ssl]\n")

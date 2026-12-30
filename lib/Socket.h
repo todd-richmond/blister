@@ -328,7 +328,13 @@ public:
 
     virtual tstring errstr(void) const = 0;
     virtual long handshake(const Socket &s) = 0;
+    // kernel TLS encrypts file data so sendfile() may bypass the layer
+    virtual bool ktls(void) const { return false; }
     virtual ssize_t read(const Socket &s, void *buf, ulong len) = 0;
+    // only called when ktls()
+    virtual ssize_t sendfile(const Socket &, int, off_t *, size_t) {
+	return -1;
+    }
     // before the fd closes
     virtual void shutdown(void) = 0;
     virtual uint state(void) const = 0;
