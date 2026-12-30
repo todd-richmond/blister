@@ -871,13 +871,13 @@ WARN_POP()
 	LifoSemaphore sem;
 	atomic<uint> got = 0, unused = 0;
 	atomic done = false;
-	auto take = [&] {
+	auto take = [&done, &sem, &got] {
 	    while (!done.load()) {
 		if (sem.try_acquire_for(1))
 		    ++got;
 	    }
 	};
-	auto give = [&] {
+	auto give = [&sem, &unused, &done] {
 	    for (uint u = 0; u < Releases; ++u)
 		unused += sem.release();
 	    done.store(true);

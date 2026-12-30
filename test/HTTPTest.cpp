@@ -1121,10 +1121,11 @@ static void verifytest(const Sockaddr &bound) {
 #ifndef _WIN32
 // prefork workers recycle after worker.maxrequests; X-File POST obeys http.shm
 static void mptest(const char *uhttpd) {
-    const char *tmp = getenv("TMPDIR");
-    string dir(string(tmp ? tmp : "/tmp") + "/mphttptest.XXXXXX");
+    error_code ec;
+    string dir((filesystem::temp_directory_path(ec) /
+	"mphttptest.XXXXXX").string());
     const int before = fails;
-    set<string> pids;
+    set<string, less<>> pids;
     const ushort port = (ushort)(20000 + getpid() % 20000);
     const Sockaddr sa(T("127.0.0.1"), port);
 
@@ -1143,8 +1144,10 @@ static void mptest(const char *uhttpd) {
 	    "[watch]\ninterval = 1\n";
 	if ((pid = fork()) == 0) {
 	    const int fd = open((dir + "/log").c_str(), O_WRONLY | O_CREAT |
-		O_TRUNC, 0644);
+		O_TRUNC, 0600);
 
+	    if (fd < 0)
+		_exit(127);
 	    dup2(fd, 1);
 	    dup2(fd, 2);
 	    execl(uhttpd, uhttpd, "--installdir", dir.c_str(), "--lockfile",
@@ -1180,7 +1183,7 @@ static void mptest(const char *uhttpd) {
 	HTTPClient hc;
 
 	if (hc.connect(sa, false, 5000) && hc.get(T("/pid")))
-	    pids.insert(string(hc.data(), hc.size()));
+	    pids.emplace(hc.data(), hc.size());
     }
     check(pids.size() >= 3);
     check(post(status) == dir + "/f 3 294" && status == 200);

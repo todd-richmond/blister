@@ -1741,7 +1741,7 @@ Resolver::Mux::Conn *Resolver::Mux::pick(MuxReq &req, usec_t now, int &err) {
     round = (req.sent - 1) / nservers;
     wait = round ? max((retransmit << min(round, 8U)) / nservers,
 	(usec_t)100000) : retransmit;
-    retries.push({now + wait, req.first, req.q.id(), req.sent});
+    retries.emplace(now + wait, req.first, req.q.id(), req.sent);
     if (!armed || now + wait < armed) {
 	armed = now + wait;
 	timeout(onTimeout, (ulong)((wait + 999) / 1000));
