@@ -262,6 +262,10 @@ private:
     friend class SockaddrList;
 };
 
+#if defined(BLISTER_DLL) && !defined(BUILD_BLISTER)	// MSVC: no export+extern
+extern template class BLISTER ObjectList<ObjectListNode<Sockaddr>>;
+#endif
+
 // Socket address list for hosts that resolve to multiple results
 class BLISTER SockaddrList: public ObjectList<ObjectListNode<Sockaddr>> {
 public:

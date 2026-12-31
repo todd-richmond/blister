@@ -399,6 +399,10 @@ tstring Sockaddr::str(const tstring &val) const {
     return val.contains(':') ? T("[") + val + T("]") + buf : val + buf;
 }
 
+#ifdef BLISTER_DLL
+template class BLISTER ObjectList<ObjectListNode<Sockaddr>>;
+#endif
+
 bool SockaddrList::insert(const tchar *host, ushort port, Sockaddr::Proto
     proto) {
     tchar buf[8];

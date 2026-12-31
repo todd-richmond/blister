@@ -29,7 +29,7 @@
  */
 using lruhash_t = uint64_t;
 
-class BLISTER LRUCacheEntry {
+class LRUCacheEntry {
 public:
     LRUCacheEntry(const void *d, ulong s): hash(rapid_hash(d, s)) {}
 

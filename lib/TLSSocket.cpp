@@ -1682,3 +1682,9 @@ bool SMTPTLSClientT<B>::starttls(void) {
 
 template class BLISTERTLS SMTPTLSClientT<AsyncSMTPClient>;
 template class BLISTERTLS SMTPTLSClientT<SMTPClient>;
+
+#ifdef _WIN32	// emit and export the vftable: member templates don't
+template SMTPTLSClientT<SMTPClient>::SMTPTLSClientT();
+template SMTPTLSClientT<AsyncSMTPClient>::SMTPTLSClientT(Dispatcher &,
+    TLSContext &);
+#endif

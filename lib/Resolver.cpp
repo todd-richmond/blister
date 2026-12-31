@@ -395,7 +395,7 @@ void Resolver::Query::finish(uint qsz, ushort optsize) {
     if (optsize) {
 	uchar *p = buf + qlen;
 
-	fill_n(p, OPTLEN, 0);
+	fill_n(p, OPTLEN, (uchar)0);
 	p[2] = 41;				// OPT
 	p[3] = (uchar)(optsize >> 8);		// UDP payload size
 	p[4] = (uchar)optsize;
