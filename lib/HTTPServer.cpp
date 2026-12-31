@@ -108,7 +108,7 @@ const char *HTTPServerSocket::httpdate(time_t t, char (&buf)[30]) {
     const chrono::year_month_day ymd(day);
     const chrono::hh_mm_ss hms(tp - day);
     const int year = (int)ymd.year();
-    auto two = [&buf](int pos, long n) {
+    auto two = [&buf](int pos, llong n) {
 	buf[pos] = (char)('0' + n / 10);
 	buf[pos + 1] = (char)('0' + n % 10);
     };

@@ -387,7 +387,7 @@ int Resolver::Query::wire_name(uchar *out, string_view name, uint &n) {
 }
 
 void Resolver::Query::finish(uint qsz, ushort optsize) {
-    fill_n(buf, HDRLEN, 0);
+    fill_n(buf, HDRLEN, (uchar)0);
     buf[2] = 0x01;				// RD
     buf[5] = 1;					// QDCOUNT
     optsz = optsize;

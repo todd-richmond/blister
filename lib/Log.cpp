@@ -276,7 +276,7 @@ void Log::LogFile::roll(void) {
     pos = path.find_last_of(T("/\\"));
     const size_t base = pos == path.npos ? 0 : pos + 1;
     const tstring directory = path.substr(0, base);
-    const tstring prefix = path.substr(base) + '.';
+    const tstring prefix = path.substr(base) + (tchar)'.';
 
     if (!(dir = topendir(directory.empty() ? T(".") : directory.c_str())))
 	return;
