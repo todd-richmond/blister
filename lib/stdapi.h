@@ -1889,9 +1889,9 @@ protected:
 
 // fast single linked object list
 template<class C>
-class BLISTER_TEMPLATE ObjectList: nocopy {
+class BLISTER ObjectList: nocopy {
 public:
-    struct BLISTER_TEMPLATE Node: nocopy {
+    struct BLISTER Node: nocopy {
 	Node() = default;
 
 	C *next = nullptr;
@@ -2040,7 +2040,7 @@ private:
 
 // ObjectList with size counter
 template<class C, class Size = ObjectListSize>
-class BLISTER_TEMPLATE SizedObjectList: public ObjectList<C> {
+class BLISTER SizedObjectList: public ObjectList<C> {
 public:
     using Base = ObjectList<C>;
 
@@ -2087,7 +2087,7 @@ protected:
 };
 
 template<class C>
-struct BLISTER_TEMPLATE ObjectListNode: ObjectList<ObjectListNode<C>>::Node {
+struct BLISTER ObjectListNode: ObjectList<ObjectListNode<C>>::Node {
     __forceinline explicit ObjectListNode(const C &c): val(c) {}
     __forceinline explicit ObjectListNode(C &&c): val(std::move(c)) {}
 

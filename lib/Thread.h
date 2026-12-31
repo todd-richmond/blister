@@ -213,7 +213,7 @@ using ThreadLocalFree = void (*)(void *data);
  * RAII locking templates
  */
 template<class C, void (C::*LOCK)() = &C::lock, void (C::*UNLOCK)() = &C::unlock>
-class BLISTER FastLockerTemplate: nocopy {
+class BLISTER_TEMPLATE FastLockerTemplate: nocopy {
 public:
     explicit __forceinline FastLockerTemplate(C &lock): lck(lock) {
 	(lck.*LOCK)();
@@ -231,7 +231,7 @@ private:
 };
 
 template<class C, void (C::*LOCK)() = &C::lock, void (C::*UNLOCK)() = &C::unlock>
-class BLISTER FastUnlockerTemplate: nocopy {
+class BLISTER_TEMPLATE FastUnlockerTemplate: nocopy {
 public:
     explicit __forceinline FastUnlockerTemplate(C &lock): lck(lock) {
 	(lck.*UNLOCK)();
@@ -243,7 +243,7 @@ private:
 };
 
 template<class C, void (C::*LOCK)() = &C::lock, void (C::*UNLOCK)() = &C::unlock>
-class BLISTER LockerTemplate: nocopy {
+class BLISTER_TEMPLATE LockerTemplate: nocopy {
 public:
     explicit __forceinline LockerTemplate(C &lock, bool lockit = true):
 	lck(lock), locked(lockit) {
@@ -1112,7 +1112,7 @@ private:
 };
 
 // Thread local class instances deleted when their thread exits
-template<class C> class BLISTER ThreadLocalClass: nocopy {
+template<class C> class BLISTER_TEMPLATE ThreadLocalClass: nocopy {
 public:
     // cppcheck-suppress useInitializationList
     ThreadLocalClass() { tls_init(key); }
