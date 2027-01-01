@@ -39,7 +39,7 @@ Timing::Stats *Timing::Stats::newstats(const tchar *k, uint klen, strhash_t h) {
 	sizeof (tchar);
 
     s = (Stats *)operator new(max(bytes, sizeof (Stats)),
-	align_val_t(alignof (Stats)));
+	align_val_t(alignof(Stats)));
     new (s) Stats(h, klen);
     memcpy(s->key, k, (size_t)klen * sizeof (tchar));
     s->key[klen] = 0;

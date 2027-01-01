@@ -250,6 +250,9 @@ private:
     // poller written state kept off the olock and rlist lines
     atomic<msec_t> cache = 0;
     atomic_bool polling = false;
+#ifdef __APPLE__
+    atomic_bool slow = false;
+#endif
     // Start of the stall check interval; 1 to arm, 0 when idle.
     atomic<msec_t> stalled = 0;
     atomic_bool zpending = false;

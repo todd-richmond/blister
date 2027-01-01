@@ -97,6 +97,9 @@ typedef pthread_key_t tlskey_t;
 
 #include <atomic>
 #include <condition_variable>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 #include <mutex>
 #include <semaphore>
 #include <set>
@@ -518,6 +521,64 @@ protected:
     condition_variable cv;
 };
 
+#ifdef __APPLE__
+// libc++ timed semaphore waits can sleep through a release for milliseconds
+template<class C>
+class BLISTER TimedSemaphore: nocopy {
+public:
+    explicit TimedSemaphore() {
+	while (!(sem = dispatch_semaphore_create(0)))
+	    THREAD_YIELD();
+    }
+#if !OS_OBJECT_USE_OBJC_RETAIN_RELEASE
+    ~TimedSemaphore() { dispatch_release(sem); }
+#endif
+
+    void acquire(void) { dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER); }
+    static constexpr ptrdiff_t max(void) noexcept { return C::max(); }
+    void release(ptrdiff_t count = 1) {
+	for (; count > 0; --count)
+	    dispatch_semaphore_signal(sem);
+    }
+    bool try_acquire(void) noexcept {
+	return !dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW);
+    }
+    bool try_acquire_for(ulong msec) {
+	if (msec == INFINITE || msec > INT64_MAX / NSEC_PER_MSEC) {
+	    acquire();
+	    return true;
+	}
+	return wait((int64_t)(msec * NSEC_PER_MSEC));
+    }
+    template<class Rep, class Period>
+    bool try_acquire_for(const chrono::duration<Rep, Period> &timeout) {
+	using Wide = conditional_t<is_integral_v<Rep>, __int128_t, double>;
+	const chrono::duration<Wide, Period> t(timeout);
+
+	if (t.count() <= 0)
+	    return try_acquire();
+	if (t >= chrono::nanoseconds::max())
+	    return try_acquire_for(INFINITE);
+	return wait(chrono::ceil<chrono::nanoseconds>(t).count());
+    }
+    template<class Clock, class Duration>
+    bool try_acquire_until(const chrono::time_point<Clock, Duration> &due) {
+	const auto now = Clock::now();
+
+	return due <= now ? try_acquire() : try_acquire_for(due - now);
+    }
+
+private:
+    bool wait(int64_t ns) {
+	return !dispatch_semaphore_wait(sem, ns ?
+	    dispatch_time(DISPATCH_TIME_NOW, ns) : DISPATCH_TIME_NOW);
+    }
+
+    dispatch_semaphore_t sem;
+};
+
+#else
+
 template<class C>
 class BLISTER TimedSemaphore: public C, nocopy {
 public:
@@ -535,6 +596,7 @@ public:
 	return this->try_acquire_for(chrono::milliseconds(msec));
     }
 };
+#endif
 
 using FastSemaphore = TimedSemaphore<binary_semaphore>;
 using Semaphore = TimedSemaphore<counting_semaphore<>>;

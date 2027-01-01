@@ -918,7 +918,8 @@ inline const uint64_t mach_usec = [] {
     mach_timebase_info_data_t tb;
 
     mach_timebase_info(&tb);
-    return (uint64_t)(((__uint128_t)tb.numer << 64) / (tb.denom * 1000ULL));
+    return (uint64_t)(((__uint128_t)tb.numer << 64) /
+	((__uint128_t)tb.denom * 1000));
 }();
 
 static __forceinline msec_t mticks(void) {
@@ -1068,8 +1069,10 @@ __forceinline T atoun(const tchar *str, size_t len) {
     while (len >= 2 && (d = (size_t)(tuchar)*str - '0') <= 9) {
 	size_t d2 = (size_t)(tuchar)str[1] - '0';
 
-	if (d2 > 9)
-	    return (T)(val * 10 + d);
+	if (d2 > 9) {
+	    val = val * 10 + d;
+	    return (T)val;
+	}
 	val = val * 100 + d * 10 + d2;
 	str += 2;
 	len -= 2;

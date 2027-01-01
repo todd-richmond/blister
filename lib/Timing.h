@@ -137,7 +137,7 @@ private:
 	Stats(strhash_t h, uint k): hash(h), klen(k) {}
 	static Stats *newstats(const tchar *k, uint klen, strhash_t h);
 	static void delstats(Stats *s) {
-	    operator delete((void *)s, align_val_t(alignof (Stats)));
+	    operator delete((void *)s, align_val_t(alignof(Stats)));
 	}
     };
 

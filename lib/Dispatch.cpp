@@ -610,7 +610,20 @@ int Dispatcher::onStart() {
 		(long)(msec / 1000), (long)((msec % 1000) * 1000000)
 	    };
 
+#ifdef __APPLE__
+	    // with no I/O, check for blocked callbacks before the 2 ms tick.
+	    const bool probe = msec && maxthreads > 2 &&
+		stalled.load(memory_order_relaxed) > 1 &&
+		!slow.load(memory_order_relaxed);
+
+	    if (probe)
+		ts = {0, 100000};
+#endif
 	    nevts = kevent(evtfd, NULL, 0, evts, MAX_EVENTS, &ts);
+#ifdef __APPLE__
+	    if (probe && !nevts)
+		stalled.store(1, memory_order_relaxed);
+#endif
 	}
 #endif
 #ifndef DSP_POLL
@@ -663,6 +676,9 @@ void Dispatcher::cleanup(void) {
 	}
     }
     backlog = 0;
+#ifdef __APPLE__
+    slow.store(false, memory_order_relaxed);
+#endif
     stalled.store(0, memory_order_relaxed);
     zpending.store(false, memory_order_relaxed);
 }
@@ -1640,6 +1656,10 @@ uint Dispatcher::unstall(msec_t now, uint msec) {
 	n = st == 1 ? 1 : min(pending, STALL_BATCH);
     else
 	n = backlog != 0;
+#ifdef __APPLE__
+    // each pop counts down the previous sample, not new arrivals.
+    slow.store(pending && backlog, memory_order_relaxed);
+#endif
     backlog = pending;
     stalled.store(pending ? now : 0, memory_order_relaxed);
     olock.unlock();
@@ -1675,7 +1695,11 @@ void Dispatcher::wake(uint cnt, bool force) {
 	uint n = (min)({cnt, maxwake, (uint)(rsz - s)});
 	// leave room for the poller without serializing dual-core callbacks
 	static const uint cpus = Processor::count();
-	const uint cap = cpus > 2 ? cpus - 1 : cpus;
+	const uint cap =
+#ifdef __APPLE__
+	    !slow.load(memory_order_relaxed) ? min(2U, cpus) :
+#endif
+	    cpus > 2 ? cpus - 1 : cpus;
 	const uint w = (uint)workers.load(memory_order_relaxed);
 	const uint parked = sema4.waiting();
 	const uint awake = w > parked ? w - parked : 0;
