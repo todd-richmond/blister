@@ -279,7 +279,7 @@ private:
     shared_ptr<StickyCondvar> newcv(void) {
 	return make_shared<StickyCondvar>(this->lk);
     }
-    void reaping(Base::Entry &e) { e.cv->wakeall(); }
+    void reaping(const Base::Entry &e) { e.cv->wakeall(); }
     void unblocked(void) {
 	avail.broadcast();
 	for (auto &e : this->pool)
@@ -377,7 +377,7 @@ private:
     unique_ptr<AsyncCondvar> newcv(void) {
 	return make_unique<AsyncCondvar>(acv.dispatcher(), this->lk);
     }
-    void reaping(Base::Entry &e) { e.cv->requeue(acv); }
+    void reaping(const Base::Entry &e) { e.cv->requeue(acv); }
     void unblocked(void) {
 	acv.broadcast();
 	for (auto &e : this->pool)

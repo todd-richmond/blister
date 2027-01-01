@@ -305,10 +305,11 @@ public:
     __forceinline void lock(void) {
 	// cppcheck-suppress knownConditionTrueFalse
 	while (UNLIKELY(!try_lock())) {
-	    uint limit = spins > 0;
+	    uint left = spins;
 
 	    do {
-		spin_backoff(limit, spins);
+		spin_release(left != 0, true);
+		left = left ? left - 1 : spins;
 	    } while (test_lock());
 	}
     }

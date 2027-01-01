@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <iomanip>
 #include <fstream>
 #include <map>
@@ -254,6 +255,33 @@ static int classtests(int &tests) {
 	tests++;
 	if (!tm.snapshot().empty())
 	    fail(T("FAIL: Timing clear"));
+
+	for (uint pass = 0; pass < 2; ++pass) {
+	    vector<jthread> writers;
+	    Timing::Row want;
+
+	    for (uint i = 0; i < 8; ++i) {
+		writers.emplace_back([&tm] {
+		    for (timing_t limit : Timing::Limits) {
+			tm.add(T("a"), limit);
+			tm.add(T("a"), limit + 1);
+		    }
+		});
+		for (uint j = 0; j < size(Timing::Limits); ++j) {
+		    ++want.cnts[j];
+		    ++want.cnts[j + 1];
+		    want.tot += 2 * Timing::Limits[j] + 1;
+		}
+	    }
+	    writers.clear();
+	    rows = tm.snapshot();
+	    tests++;
+	    if (rows.size() != 1 || rows[0].tot != want.tot ||
+		rows[0].cnt != 16 * size(Timing::Limits) ||
+		!ranges::equal(rows[0].cnts, want.cnts))
+		fail(T("FAIL: concurrent Timing buckets after reset"));
+	    tm.clear();
+	}
     }
     {
 	tcout << T("Testing Prometheus OpenMetrics output...\n");
@@ -1007,6 +1035,54 @@ WARN_POP()
 	if (acquired != first || pool.size() != 1)
 	    fail(T("FAIL: ResourcePool sticky wait on reaped resource"));
 	pool.release(acquired);
+    }
+    {
+	tcout << T("Testing dispatcher progress with blocked callbacks...\n");
+	static Semaphore entered, resume, proceed;
+	static atomic_uint turns;
+	static uint observed;
+	const uint count = min(Processor::count() + 3, 32U);
+	Config cfg;
+	Dispatcher dspr(cfg);
+	deque<DispatchObj> jobs;
+	DispatchObj repeat(dspr, [](DispatchObj *obj) {
+	    if (!turns) {
+		entered.release();
+		proceed.acquire();
+	    }
+	    if (++turns < 3)
+		obj->ready();
+	});
+	DispatchObj fast(dspr, [](DispatchObj *) {
+	    observed = turns;
+	    entered.release();
+	});
+	uint running = 0;
+	bool ok;
+
+	if (!dspr.start(count + 1)) {
+	    tcout << T("ERROR: dispatcher start failed\n");
+	    return 1;
+	}
+	for (uint i = 0; i < count; ++i)
+	    jobs.emplace_back(dspr).ready([](DispatchObj *) {
+		entered.release();
+		resume.acquire();
+	    });
+	while (running < count && entered.try_acquire_for(5000))
+	    ++running;
+	msleep(5);	// Let the queue stay idle past the stall interval.
+	repeat.ready();
+	ok = running == count && entered.try_acquire_for(5000);
+	if (ok)
+	    fast.ready();
+	proceed.release();
+	ok = ok && entered.try_acquire_for(5000);
+	resume.release(count);
+	dspr.stop();
+	tests++;
+	if (!ok || observed != 2)
+	    fail(T("FAIL: dispatcher did not yield after one follow-up"));
     }
     {
 	tcout << T("Testing async resource pool sticky handoff...\n");

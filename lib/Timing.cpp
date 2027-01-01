@@ -35,8 +35,11 @@ Timing::Stats *Timing::Stats::newstats(const tchar *k, uint klen, strhash_t h) {
 
     if (!klen)
 	klen = (uint)tstrlen(k);
-    s = (Stats *)operator new(offsetof(Stats, key) + ((size_t)klen + 1) *
-	sizeof (tchar), align_val_t(alignof (Stats)));
+    const size_t bytes = offsetof(Stats, key) + ((size_t)klen + 1) *
+	sizeof (tchar);
+
+    s = (Stats *)operator new(max(bytes, sizeof (Stats)),
+	align_val_t(alignof (Stats)));
     new (s) Stats(h, klen);
     memcpy(s->key, k, (size_t)klen * sizeof (tchar));
     s->key[klen] = 0;
@@ -51,13 +54,14 @@ Timing::~Timing() {
 }
 
 void Timing::add(const tchar *key, uint klen, strhash_t hash, timing_t diff) {
+    static atomic_uint seq;
+    static thread_local const bool odd = seq.fetch_add(1,
+	memory_order_relaxed) & 1;
     uint idx = hash & (CACHESIZE - 1);
     Stats *stats;
-    uint slot = 0;
+    const uint slot = LIKELY(diff <= Limits[1]) ? (uint)(diff > Limits[0]) :
+	(uint)(lower_bound(Limits + 2, end(Limits), diff) - Limits);
 
-    // branch free: dispersed times mispredict a binary search
-    for (timing_t l : Limits)
-	slot += (uint)(l < diff);
     stats = cache[idx].load(memory_order_acquire);
     // the adjacent slot absorbs a cache collision between 2 hot keys
     if (UNLIKELY(!(stats && stats->hash == hash)))
@@ -74,9 +78,11 @@ void Timing::add(const tchar *key, uint klen, strhash_t hash, timing_t diff) {
 
 		if (old) {
 		    pos->second = old.mapped();
-		    pos->second->tot.store(0, memory_order_relaxed);
-		    for (auto &c : pos->second->cnts)
-			c.store(0, memory_order_relaxed);
+		    for (auto *p : { &pos->second->a, &pos->second->b }) {
+			p->tot.store(0, memory_order_relaxed);
+			for (auto &c : p->cnts)
+			    c.store(0, memory_order_relaxed);
+		    }
 		} else {
 		    pos->second = Stats::newstats(key, klen, hash);
 		}
@@ -95,8 +101,10 @@ void Timing::add(const tchar *key, uint klen, strhash_t hash, timing_t diff) {
 	cache[idx].store(stats, memory_order_release);
 	lck.unlock_shared();
     }
-    stats->cnts[slot].fetch_add(1, memory_order_relaxed);
-    stats->tot.fetch_add(diff, memory_order_relaxed);
+    auto &s = odd ? stats->b : stats->a;
+
+    s.cnts[slot].fetch_add(1, memory_order_relaxed);
+    s.tot.fetch_add(diff, memory_order_relaxed);
 }
 
 void Timing::clear() {
@@ -295,9 +303,11 @@ vector<Timing::Row> Timing::snapshot(bool sort_key, size_t top) const {
 	Row &row = rows.emplace_back();
 
 	row.key.assign(stats->key, stats->klen);
-	row.tot = stats->tot.load(memory_order_relaxed);
+	row.tot = stats->a.tot.load(memory_order_relaxed) +
+	    stats->b.tot.load(memory_order_relaxed);
 	for (uint u = 0; u < TIMINGSLOTS; ++u) {
-	    row.cnts[u] = stats->cnts[u].load(memory_order_relaxed);
+	    row.cnts[u] = stats->a.cnts[u].load(memory_order_relaxed) +
+		stats->b.cnts[u].load(memory_order_relaxed);
 	    row.cnt += row.cnts[u];
 	}
     }

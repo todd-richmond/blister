@@ -213,6 +213,7 @@ int SyncClient::onStart(void) {
 template<class R, class... Args>
 void HTTPTest::connect(uint count, ulong delay, ulong nap, Args &...args) {
     for (uint u = 0; u < count; u++) {
+	// NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
 	auto *ac = new AsyncClient<R>(*this, nap, args...);
 
 	ac->detach();
@@ -775,7 +776,12 @@ static void proxytest(HTTPTest &ht, Config &cfg, Resolver &res,
 	check(apool->refresh(sect) && spool->refresh(cfg, sect));
 	check(fetch(200) && string_view(r.data(), r.size()) == want &&
 	    sbody == want && last(want));
-	if (!secure) {		// live connections use the new credentials
+	if (!secure) {
+	    cfg.set(T("pathprefix"), T("/base"), sect);
+	    check(apool->refresh(sect) && pp->get() && !r.err() &&
+		last(want + "/base"));
+	    cfg.set(T("pathprefix"), T(""), sect);
+	    check(apool->refresh(sect) && pp->get() && !r.err() && last(want));
 	    cfg.set(T("proxy.pass"), T("nope"), sect);
 	    check(apool->refresh(sect) && spool->refresh(cfg, sect) &&
 		fetch(407));
@@ -787,6 +793,7 @@ static void proxytest(HTTPTest &ht, Config &cfg, Resolver &res,
 	cfg.set(T("proxy.url"), T("ftp://localhost:21"), sect);
 	check(!apool->refresh(sect) && !spool->refresh(cfg, sect) &&
 	    fetch(200) && (secure || px.heads().size() == seen + 2));
+	check(apool->servers({}) && pp->get() && r.err() == ESRCH);
     }
     {
 	HTTPClientPool<S> direct;
@@ -1216,6 +1223,19 @@ static int unit(HTTPTest &ht, Config &cfg) {
 	return 1;
     }
     standalone(bound, sa);
+    {
+	HTTPClient c;
+
+	check(c.connect(bound, true));
+	for (uint n : { 256U, 257U, 0U, 1U }) {
+	    string data(n, '\0');
+
+	    if (n)
+		data.back() = 'x';
+	    check(c.post(URI, data.data(), n) && c.status() == 200 &&
+		samepayload(c.data(), c.size(), data.data(), n));
+	}
+    }
     urltest();
     promtest();
     bigtest();

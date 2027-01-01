@@ -1117,6 +1117,8 @@ ssize_t Socket::writev(const iovec *iov, int count) const {
 #else
     msghdr msgh {};
 
+    if (count == 1 && iov->iov_len <= INT_MAX)
+	return write(iov->iov_base, (uint)iov->iov_len);
     msgh.msg_iov = (iovec *)iov;			// NOSONAR
     msgh.msg_iovlen = static_cast<decltype(msgh.msg_iovlen)>(count);
     return sendmsg(msgh, 0);	// writev() can't pass MSG_NOSIGNAL

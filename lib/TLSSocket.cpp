@@ -1001,10 +1001,15 @@ public:
     explicit TLSLayer(SSL *s): ssl(s) {
 	BIO *b = SSL_get_rbio(ssl);
 
+	if (active.fetch_add(1, memory_order_relaxed) >= 128)
+	    SSL_set_mode(ssl, SSL_MODE_RELEASE_BUFFERS);
 	BIO_set_callback_ex(b, onread);
 	BIO_set_callback_arg(b, (char *)this);
     }
-    ~TLSLayer() override { SSL_free(ssl); }
+    ~TLSLayer() override {
+	SSL_free(ssl);
+	active.fetch_sub(1, memory_order_relaxed);
+    }
 
     tstring errstr(void) const override { return tlserr; }
     long handshake(const Socket &s) override;
@@ -1056,6 +1061,7 @@ private:
     static int sockread(BIO *b, char *buf, size_t len, size_t *done);
     static int sockwrite(BIO *b, const char *buf, size_t len, size_t *done);
 
+    static inline atomic_uint active = 0;
     uint flags = 0;
     bool ktlsrx = false, ktlstx = false;
     tstring tlserr;
@@ -1353,9 +1359,8 @@ static SSL_CTX *newctx(const Config &cfg, const tchar *sect, bool server,
     SSL_CTX_set_options(ctx.get(), SSL_OP_ALL | SSL_OP_IGNORE_UNEXPECTED_EOF |
 	SSL_OP_NO_RENEGOTIATION | (cfg.get(T("tls.ktls"), false, sect) ?
 	SSL_OP_ENABLE_KTLS : 0) | cfg.get(T("tls.options"), (uint64_t)0, sect));
-    // idle sessions hold no record buffers; a 64KB read buffer was slower
     SSL_CTX_set_mode(ctx.get(), SSL_MODE_ENABLE_PARTIAL_WRITE |
-	SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS);
+	SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     // fewer recvs: polls check SSL_has_pending for buffered records
     SSL_CTX_set_read_ahead(ctx.get(), 1);
     if (!ciphers.empty() && !SSL_CTX_set_cipher_list(ctx.get(),
@@ -1642,7 +1647,9 @@ void HTTPTLSServer::starttls(void) {
 }
 
 bool HTTPTLSClient::starttls(void) {
-    if (!tctx.handshake(sock, addr)) {
+    if (!tctx)
+	tctx = &TLSContext::client();
+    if (!tctx->handshake(sock, addr)) {
 	sockerr = sock.err() ? sock.err() : EPROTO;
 	return false;
     }

@@ -860,7 +860,7 @@ bool qpdecode(const char *in, size_t sz, void *&out, size_t &outsz) {
 		    o = pack32(v, used, o);
 		    keep = q + popcount(used & ((2U << (31 -
 			countl_zero(esc))) - 1));
-		    p += len + (stop ? 0 : esc >> 30);
+		    p += (size_t)len + (stop ? 0 : esc >> 30);
 		}
 		if (!stop)
 		    continue;
@@ -1226,8 +1226,7 @@ template<Codec C> static void fileencode(const tchar *file, const void *in,
 
     out = new char[sizeof (begin) + filestr.size() + 2 + (len + 2) / 3 * 4 +
 	(len + 44) / 45 * 3 + 1 + sizeof (end) + 32];
-    // copy_n inlines constant sizes that a fortified memcpy would call
-    copy_n(begin, sizeof (begin) - 1, out);
+    memcpy(out, begin, sizeof (begin) - 1);
     outsz = sizeof (begin) - 1;
     memcpy(out + outsz, filestr.data(), filestr.size());
     outsz += filestr.size();
@@ -1235,7 +1234,7 @@ template<Codec C> static void fileencode(const tchar *file, const void *in,
     out[outsz++] = '\n';
     outsz += encode<C>((const uchar *)in, len, out + outsz, true);
     out[outsz++] = codecchar<C>(0);
-    copy_n(end, sizeof (end), out + outsz);
+    memcpy(out + outsz, end, sizeof (end));
     outsz += sizeof (end) - 1;
 }
 

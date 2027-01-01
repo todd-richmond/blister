@@ -49,6 +49,21 @@ Other build systems:
 
 `configure` has equivalents for the sanitizer and PGO builds: `--enable-tsan` and `--with-pgo=generate|use`. Like CMake it uses OpenSSL 3.5 or newer from the compiler prefix, else pkg-config; `--with-openssl=DIR|no` overrides.
 
+### GCC profile-guided build
+
+Train on traffic representative of the service. This example uses echo, HTTP and HTTPS (requires OpenSSL). Keep the same build directory and its `.pgo/` profiles, but rebuild all objects when switching modes.
+
+```sh
+b=$(mktemp -d) &&
+cmake -S . -B "$b" -DCMAKE_BUILD_TYPE=Release -DPGO=generate &&
+cmake --build "$b" -j4 --target echotest httptest &&
+timeout 60 "$b/test/echotest" -l 500000 &&
+timeout 60 "$b/test/httptest" -l 500000 &&
+timeout 60 "$b/test/httptest" -l 200000 -ssl &&
+cmake -S . -B "$b" -DPGO=use &&
+cmake --build "$b" --clean-first -j4 --target echotest httptest
+```
+
 ## Try it
 
 `echotest` is an echo server and load-generating client built on the reactor. By default one process runs both, so this runs 200,000 loops using 20 sockets and up to 20 threads:

@@ -810,6 +810,8 @@ void Log::endlog(Tlsdata &tlsd) {
 
 		tm2 = gmt ? localtime_r(&now_sec, &tmbuf2) : tm;
 		tm = gmt ? tm : gmtime_r(&now_sec, &tmbuf2);
+		if (!tm2 || !tm)
+		    tm2 = tm = &tmbuf2;
 		diff = (tm2->tm_hour - tm->tm_hour) * 100 + tm2->tm_min -
 		    tm->tm_min;
 		if (tm->tm_wday != tm2->tm_wday)

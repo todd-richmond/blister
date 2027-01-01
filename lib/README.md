@@ -61,7 +61,8 @@ Link `libblister`; add `libblistertls` for TLS or MPHTTP (SChannel on Windows, O
   - With a `Resolver`, `connect` resolves a host and `mx` fails over across exchangers (RFC 5321); an exchanger list skips the lookup.
 - [TLSSocket.h](TLSSocket.h)
   - `TLSContext` attaches TLS; `TLSContext::Info` has session details. Clients verify by default (`tls.verify`); `tls.ktls` enables kernel TLS (server `sendfile()` of large files); `tls.sshkey=false` self-signs an ephemeral key instead of `~/.ssh/id_*`; `tls.keyalg` picks it (`EC` default, `ED25519`, `ED448`, `ML-DSA-44/65/87`; ML-DSA needs peers that verify it).
-  - `HTTPTLSServer`, `HTTPTLSClient`, and `AsyncHTTPTLSClient` add HTTPS; TLS defaults on for https URLs and ports 443 and 8443.
+  - OpenSSL connections opened with 128 or more TLS connections already active in the process release idle record buffers. Others retain them (about 32 KiB each). The choice lasts for the connection.
+  - `HTTPTLSServer`, `HTTPTLSClient`, and `AsyncHTTPTLSClient` add HTTPS; TLS defaults on for https URLs and ports 443 and 8443. HTTP clients load the default TLS context on first TLS use; call `TLSContext::client()` at startup to preload it.
   - `SMTPTLSClientT` backs `SMTPTLSClient` and `AsyncSMTPTLSClient` (trailing `TLSContext &`). Port 465 defaults to implicit TLS and 587 to STARTTLS; set `tls()` or `starttls(bool)`. Async handshakes and STARTTLS don't block.
 
 ## Threads and utilities

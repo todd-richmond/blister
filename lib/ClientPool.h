@@ -109,6 +109,7 @@ public:
 	{
 	    FastSpinLocker lkr(lck);
 
+	    direct.store(nullptr, memory_order_release);
 	    id = section ? section : T("");
 	    prefix = path;
 	    if (px || purl.empty())
@@ -157,6 +158,8 @@ public:
 
 	old.assign(make_move_iterator(mid), make_move_iterator(last));
 	srvs.erase(mid, last);
+	direct.store(srvs.size() == 1 && prefix.empty() ? srvs.front().get() :
+	    nullptr, memory_order_release);
 	return ok;
     }
 
@@ -177,7 +180,7 @@ protected:
     static constexpr uint ConnectTimeout = 30 * 1000, IdleTimeout = 30 * 1000,
 	IOTimeout = 90 * 1000, MaxTries = 5, MinConnections = 16;
 
-    static const Sockaddr &address(const shared_ptr<Server> &s) {
+    static const Sockaddr &address(const Server *s) {
 	static const Sockaddr none;
 
 	return s ? s->addr : none;
@@ -231,6 +234,11 @@ protected:
 	usec_t now = 0;				// read only if one is down
 	double total = 0;
 
+	// A lone server wins even during backoff.
+	if (srvs.size() == 1) {
+	    avail = 1;
+	    return &srvs.front();
+	}
 	avail = 0;
 	for (bool all : { false, true }) {
 	    for (const auto &s : srvs) {
@@ -290,6 +298,7 @@ protected:
     shared_ptr<const HTTPProxy> proxy;
     optional<bool> tls;
     vector<shared_ptr<Server>> srvs;
+    atomic<const Server *> direct = nullptr;
 
 private:
     static bool parse(vector<pair<Sockaddr, double>> &out, tstring_view item) {
@@ -375,7 +384,7 @@ public:
 	~Request() { release(); }
 
 	// server that last handled the request
-	const Sockaddr &address(void) const { return pool.address(conn); }
+	const Sockaddr &address(void) const { return pool.address(conn.get()); }
 	// response of the last request; nullptr if no server was available
 	// or after release()
 	C *client(void) const { return cl.get(); }
@@ -605,7 +614,7 @@ public:
 	    AsyncHTTPClient::Request(parent), pool(p) {}
 
 	// server that last handled the request
-	const Sockaddr &address(void) const { return pool.address(conn); }
+	const Sockaddr &address(void) const { return pool.address(conn.get()); }
 
 	void del(DispatchCallback cb, const tchar *path) {
 	    send(cb, T("DELETE"), path);
@@ -659,7 +668,7 @@ public:
     private:
 	// path, when set, rebuilds target
 	bool dispatch(const tchar *path, bool retrying = false) {
-	    C *cl = pool.select(conn, index, target, path);
+	    C *cl = pool.select(conn, hint, target, path);
 	    const DispatchCallback cb = ucaller;
 
 	    if (!cl)
@@ -718,7 +727,7 @@ public:
 
 	shared_ptr<Server> conn;
 	tstring hdrs, method, target;
-	size_t index = 0;
+	C *hint = nullptr;
 	bool invalidhdrs = false;
 	uint ntries = 0;
 	AsyncHTTPClientPool &pool;
@@ -744,10 +753,15 @@ private:
 		++(c->numPending() ? nactive : nidle);
 	}
     }
-    // least busy client of the next server, reserved so selects balance
-    // and a refresh cannot delete it
-    C *select(shared_ptr<Server> &sel, size_t &index, tstring &target,
+    C *select(shared_ptr<Server> &sel, C *&hint, tstring &target,
 	const tchar *path) {
+	// sel keeps hint alive even if a refresh drops the server.
+	if (path && sel && direct.load(memory_order_acquire) == sel.get() &&
+	    !hint->reserveIdle()) {
+	    target = path;
+	    return hint;
+	}
+
 	shared_ptr<Server> old;
 	FastSpinLocker lkr(lck);
 	uint avail, least = UINT_MAX;
@@ -761,16 +775,11 @@ private:
 
 	auto &clients = static_cast<Conn &>(**s).clients;
 
-	// Clients only append while sel owns the server. Retries scan afresh.
-	if (path && sel == *s && !clients[index]->numPending()) {
-	    best = clients[index];
-	    best->acquire();
-	    return best;
-	}
-	for (size_t i = 0; i < clients.size(); i++) {
-	    if (const uint n = clients[i]->numPending(); n < least) {
-		index = i;
-		best = clients[i];
+	if (path && sel == *s && !hint->reserveIdle())
+	    return hint;
+	for (C *c : clients) {
+	    if (const uint n = c->reserveIdle(); n < least) {
+		best = c;
 		if (!(least = n))
 		    break;
 	    }
@@ -780,12 +789,13 @@ private:
 	    best = new C(dsp, (*s)->addr);
 	    configure(*best, **s);
 	    best->timeout(cto, rto);
-	    index = clients.size();
 	    clients.push_back(best);
 	}
-	best->acquire();
+	if (least)
+	    best->acquire();
 	if (sel != *s)
 	    old = exchange(sel, *s);
+	hint = best;
 	return best;
     }
     Server *newserver(const Sockaddr &sa) const override {

@@ -242,13 +242,15 @@ private:
     alignas(CACHELINE_SZ) SpinLock olock;
     SizedObjectList<DispatchObj, ObjectListAtomicSize> rlist;
     ObjectList<DispatchObj> zlist;
+    uint backlog = 0;
+    msec_t lastpop = 0;
     alignas(CACHELINE_SZ) atomic_uint_fast32_t scanning = 0;
     dspsema4_t sema4;
     alignas(CACHELINE_SZ) SpinLock tlock;
     // poller written state kept off the olock and rlist lines
     atomic<msec_t> cache = 0;
     atomic_bool polling = false;
-    // last wake past the cap; 0 when no capped work waits
+    // Start of the stall check interval; 1 to arm, 0 when idle.
     atomic<msec_t> stalled = 0;
     atomic_bool zpending = false;
     msec_t due;

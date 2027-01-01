@@ -713,10 +713,11 @@ void HTTPServerSocket::send(void) {
 	nagleon = false;
     }
     for (;;) {
-	bool more = false;
+	const int cnt = iov[2].iov_len ? 3 : iov[1].iov_len ? 2 : 1;
 	size_t left;
+	bool more = false;
 
-	if ((out = writev(iov, 3)) == -1)
+	if ((out = writev(iov, cnt)) == -1)
 	    break;
 	left = (size_t)out;
 	for (auto &v : iov) {
@@ -807,14 +808,22 @@ void HTTPServerSocket::reply(const char *p, ulong len) {
     if (!nolen)
 	hdrs.writev("Content-Length: ", (ullong)body.size() + len, CRLF);
     hdrs.write(CRLF);
+    const bool compact = !fleft && len <= 256 && body.size() <= 256 - len;
+
+    if (compact && !nobody) {
+	if (!body.empty())
+	    hdrs.write(body);
+	if (len)
+	    hdrs.write(p, (streamsize)len);
+    }
     const string_view headers(hdrs.view());
 
     iov[0].iov_base = (char *)headers.data();	// NOSONAR
     iov[0].iov_len = (iovlen_t)headers.size();
     iov[1].iov_base = (char *)body.data();	// NOSONAR
-    iov[1].iov_len = nobody ? 0 : (iovlen_t)body.size();
+    iov[1].iov_len = nobody || compact ? 0 : (iovlen_t)body.size();
     iov[2].iov_base = (char *)p;		// NOSONAR
-    iov[2].iov_len = nobody ? 0 : (iovlen_t)(len - fleft);
+    iov[2].iov_len = nobody || compact ? 0 : (iovlen_t)(len - fleft);
     // an early error may leave the body unread
     stats.requests.record(_status, elapsed, min(postin, postsz),
 	nobody ? 0 : (ullong)body.size() + len);
@@ -915,7 +924,7 @@ void HTTPServerSocket::status(uint sts, string_view mime, time_t mtime,
     ss.reset();
     hdrs.writev(prot, ' ', sts, ' ', str, CRLF);
     if (date) {
-	static thread_local char now[30];
+	static thread_local char now[30] = "";
 	static thread_local time_t last;
 
 	if (const time_t t = time(nullptr); t != last) {

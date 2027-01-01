@@ -112,8 +112,8 @@ private:
  */
 class BLISTERTLS HTTPTLSClient: public HTTPClient {
 public:
-    explicit HTTPTLSClient(TLSContext &ctx = TLSContext::client()):
-	tctx(ctx) {}
+    HTTPTLSClient() = default;
+    explicit HTTPTLSClient(TLSContext &ctx): tctx(&ctx) {}
 
     bool secure(void) const { return sock.layer() != nullptr; }
     // TLS over the current connection, such as a shared fd or proxy tunnel
@@ -131,7 +131,7 @@ protected:
     }
 
 private:
-    TLSContext &tctx;
+    TLSContext *tctx = nullptr;
     optional<bool> implicit;
 };
 
@@ -139,32 +139,37 @@ private:
 // neither, port 443 or 8443
 class BLISTERTLS AsyncHTTPTLSClient: public AsyncHTTPClient {
 public:
-    AsyncHTTPTLSClient(Dispatcher &d, const Sockaddr &sa,
-	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(d, sa),
-	tctx(ctx) {}
-    AsyncHTTPTLSClient(DispatchObj &parent, const Sockaddr &sa,
-	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(parent, sa),
-	tctx(ctx) {}
+    using AsyncHTTPClient::AsyncHTTPClient;
+    AsyncHTTPTLSClient(Dispatcher &d, const Sockaddr &sa, TLSContext &ctx):
+	AsyncHTTPClient(d, sa), tctx(&ctx) {}
+    AsyncHTTPTLSClient(DispatchObj &parent, const Sockaddr &sa, TLSContext &ctx):
+	AsyncHTTPClient(parent, sa), tctx(&ctx) {}
+    AsyncHTTPTLSClient(Dispatcher &d, Resolver &r, const URL &url):
+	AsyncHTTPClient(d, r, url), implicit(url.prot() == T("https")) {}
+    AsyncHTTPTLSClient(DispatchObj &parent, Resolver &r, const URL &url):
+	AsyncHTTPClient(parent, r, url), implicit(url.prot() == T("https")) {}
     AsyncHTTPTLSClient(Dispatcher &d, Resolver &r, const URL &url,
-	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(d, r, url),
-	tctx(ctx), implicit(url.prot() == T("https")) {}
+	TLSContext &ctx): AsyncHTTPTLSClient(d, r, url) { tctx = &ctx; }
     AsyncHTTPTLSClient(DispatchObj &parent, Resolver &r, const URL &url,
-	TLSContext &ctx = TLSContext::client()): AsyncHTTPClient(parent, r,
-	url), tctx(ctx), implicit(url.prot() == T("https")) {}
+	TLSContext &ctx): AsyncHTTPTLSClient(parent, r, url) { tctx = &ctx; }
 
     // TLS for later connects
     void tls(bool on) { implicit = on; }
 
 protected:
     bool onconnect(Socket &s) override {
-	return !wantstls() || tctx.layer(s, TLSContext::sni(addr).c_str());
+	if (!wantstls())
+	    return true;
+	if (!tctx)
+	    tctx = &TLSContext::client();
+	return tctx->layer(s, TLSContext::sni(addr).c_str());
     }
     bool wantstls(void) const override {
 	return implicit.value_or(addr.port() == 443 || addr.port() == 8443);
     }
 
 private:
-    TLSContext &tctx;
+    TLSContext *tctx = nullptr;
     optional<bool> implicit;
 };
 

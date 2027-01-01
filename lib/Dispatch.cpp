@@ -63,7 +63,8 @@ static constexpr uint MAX_EVENTS = 128;
 static constexpr uint MAX_WAIT_TIME = 1 * 60 * 1000;
 static constexpr uint MAX_IDLE_TIMER = 10 * 1000;
 static constexpr uint MIN_IDLE_TIMER = 1 * 1000;
-// minimum time between workers woken past the cap
+// bound thread creation on the poller even if every callback blocks
+static constexpr uint STALL_BATCH = 3;
 static constexpr uint STALL_TIME = 2;
 static constexpr uint POLL_RETRY_TIME = 100;
 
@@ -159,7 +160,11 @@ bool Dispatcher::exec() {
 	dspflag_t flags;
 	DispatchObj::Group *group;
 	DispatchObj *obj = rlist.pop_front();
+	bool follow = maxthreads > 1;
 
+	lastpop = mticks();
+	if (UNLIKELY(backlog))
+	    --backlog;
 	__builtin_prefetch(rlist.peek(), 0, 1);
 	flags = obj->flags;
 	if (UNLIKELY((group = obj->group) != nullptr)) {
@@ -208,24 +213,19 @@ bool Dispatcher::exec() {
 		    group = nullptr;
 		    break;
 		}
-		if (UNLIKELY(!running) ||
-		    !group->glist || rlist.size() >= workers.load(
-		    memory_order_relaxed))
-		    break;
-	    } else {
-		const bool groupready = group && group->glist;
-
-		if (UNLIKELY(!running) ||
-		    (!(flags & DSP_Ready) && !groupready) ||
-		    rlist.size() >= workers.load(memory_order_relaxed))
-		    break;
-		if (!groupready)
+	    }
+	    // keep one follow-up local without starving unrelated ready work
+	    if (UNLIKELY(!running) || (!follow && rlist))
+		break;
+	    follow = false;
+	    if (!group || !group->glist) {
+		if (flags & DSP_Ready)
 		    continue;
-		// hand the still active group to its next ready member
-		if (flags & DSP_Ready) {
-		    obj->flags = (flags & ~DSP_Ready) | DSP_ReadyGroup;
-		    group->glist.push_back(*obj);
-		}
+		break;
+	    }
+	    if (flags & DSP_Ready) {
+		obj->flags = (flags & ~DSP_Ready) | DSP_ReadyGroup;
+		group->glist.push_back(*obj);
 	    }
 	    obj = group->glist.pop_front();
 	    flags = obj->flags & ~DSP_ReadyGroup;
@@ -273,7 +273,7 @@ int Dispatcher::run() {
 	dspsema4_t::WaitResult r;
 
 	if (workers < Processor::count()) {
-// libstdc++ semaphores spin before parking
+	    // libstdc++ semaphores spin before parking
 #if defined(THREAD_PAUSE) && !defined(__GLIBCXX__)
 	    if (scanning.load(memory_order_acquire) == 0)
 		r = sema4.wait(INFINITE, 1024, pending);
@@ -662,6 +662,8 @@ void Dispatcher::cleanup(void) {
 	    obj->erase();
 	}
     }
+    backlog = 0;
+    stalled.store(0, memory_order_relaxed);
     zpending.store(false, memory_order_relaxed);
 }
 
@@ -1315,7 +1317,7 @@ void Dispatcher::pollSocket(DispatchSocket &ds, DispatchObj::DispatchObjCB cb,
     slock.unlock();
 #endif
 #ifdef DSP_EPOLL
-    // Readiness can arrive before epoll_ctl() returns.
+    // readiness can arrive before epoll_ctl() returns
     if (b)
 	olock.unlock();
 #elif !defined(DSP_POLL)
@@ -1570,11 +1572,14 @@ bool Dispatcher::enqueue(DispatchObj &obj, bool hipri) {
 
 // enter locked, leave unlocked for performance
 void Dispatcher::ready(DispatchObj &obj, bool hipri) {
-    bool queued = enqueue(obj, hipri);
+    const bool queued = enqueue(obj, hipri);
+    // don't wait for the poller to confirm an already idle queue
+    const bool idle = queued && rlist.size() == 1 &&
+	mticks() >= lastpop + STALL_TIME;
 
     olock.unlock();
     if (queued)
-	wake();
+	wake(1, idle);
 }
 
 void Dispatcher::call(DispatchObj &obj, dspcb_t cb) {
@@ -1596,7 +1601,7 @@ void Dispatcher::call(DispatchObj &obj, dspcb_t cb) {
 	group->active = true;
     obj.flags |= DSP_Active;
     olock.unlock();
-    obj.dcb(&obj);
+    cb(&obj);
     olock.lock();
     obj.flags &= ~DSP_Active;
     // exec() reaps or reruns obj and the group's next member
@@ -1620,17 +1625,28 @@ void Dispatcher::call(DispatchObj &obj, dspcb_t cb) {
 	wake();
 }
 
-// wake one worker past the cap per STALL_TIME while ready work waits so
-// long callbacks cannot starve it
 uint Dispatcher::unstall(msec_t now, uint msec) {
     const msec_t st = stalled.load(memory_order_relaxed);
+    uint pending, n;
 
     if (!st)
 	return msec;
     if (now < st + STALL_TIME)
 	return (min)(msec, (uint)(st + STALL_TIME - now));
-    stalled.store(!rlist.empty() ? now : 0, memory_order_relaxed);
-    wake(1, true);
+    olock.lock();
+    pending = rlist.size();
+    // add one for a slow queue; ramp up only if the stall persists
+    if (now >= lastpop + STALL_TIME)
+	n = st == 1 ? 1 : min(pending, STALL_BATCH);
+    else
+	n = backlog != 0;
+    backlog = pending;
+    stalled.store(pending ? now : 0, memory_order_relaxed);
+    olock.unlock();
+    if (!pending)
+	return msec;
+    if (n)
+	wake(n, true);
     return (min)(msec, STALL_TIME);
 }
 
@@ -1657,9 +1673,9 @@ void Dispatcher::wake(uint cnt, bool force) {
     rsz = rlist.size();
     while (cnt && rsz > s) {
 	uint n = (min)({cnt, maxwake, (uint)(rsz - s)});
-	// a few more awake workers than CPUs cover I/O without olock thrashing
+	// leave room for the poller without serializing dual-core callbacks
 	static const uint cpus = Processor::count();
-	const uint cap = cpus * 3 / 2;
+	const uint cap = cpus > 2 ? cpus - 1 : cpus;
 	const uint w = (uint)workers.load(memory_order_relaxed);
 	const uint parked = sema4.waiting();
 	const uint awake = w > parked ? w - parked : 0;
@@ -1667,17 +1683,17 @@ void Dispatcher::wake(uint cnt, bool force) {
 	if (!force && awake >= cap) {
 	    msec_t z = 0;
 
-	    // 1 lets the poller wake one past the cap at once
-	    if (stalled.compare_exchange_strong(z, 1, memory_order_relaxed))
+	    if (!stalled.load(memory_order_relaxed) &&
+		stalled.compare_exchange_strong(z, 1, memory_order_relaxed)) {
+		// pair with polling under tlock before poller checks stalled
+		const FastSpinLocker lkr(tlock);
+
 		wakeup(0);
+	    }
 	    return;
 	}
-	if (!force) {
-	    // The last scanner passes the wake on before entering a callback.
-	    if (awake >= cpus && s)
-		return;
-	    n = (min)(n, awake < cpus ? cpus - awake : 1U);
-	}
+	if (!force)
+	    n = (min)(n, cap - awake);
 
 	if (scanning.compare_exchange_weak(s, s + n, memory_order_acquire,
 	    memory_order_relaxed)) {
@@ -1692,7 +1708,7 @@ void Dispatcher::wake(uint cnt, bool force) {
 		    scanning.fetch_sub(unwoken, memory_order_relaxed);
 		}
 	    }
-	    if (!done)
+	    if (!done || done == cnt)
 		break;
 	    cnt -= done;
 	}

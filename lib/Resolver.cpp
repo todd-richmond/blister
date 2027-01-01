@@ -308,15 +308,14 @@ public:
 private:
     void finish(uint qsz, ushort optsize);
 
-    // cppcheck-suppress uninitMemberVarPrivate
-    uchar buf[MAXSIZE];
+    uchar buf[MAXSIZE] = {};
     ushort len = 0, optsz = 0, qlen = 0;
 };
 
 tstring Resolver::Query::name(void) const {
     string s;
 
-    for (const uchar *p = buf + HDRLEN; *p; p += *p + 1) {
+    for (const uchar *p = buf + HDRLEN; *p; p += (size_t)*p + 1) {
 	if (!s.empty())
 	    s += '.';
 	s.append((const char *)p + 1, *p);
@@ -1126,10 +1125,10 @@ uint Resolver::Impl::scope(const in6_addr &a) {
 
 void Resolver::Impl::sort(vector<Sockaddr> &addrs) {
     struct Dest {
-	uint label, prec, scope;
+	uint label = 0, prec = 0, scope = 0;
 	uint slabel = UINT_MAX, sscope = 0, prefix = 0;
-	bool usable = false, v6;
-	const Sockaddr *sa;
+	bool usable = false, v6 = false;
+	const Sockaddr *sa = nullptr;
     };
     vector<Dest> dests;
     vector<Sockaddr> out;
@@ -1251,14 +1250,14 @@ void Resolver::Mux::refresh(const SysConfig &sys) {
     const Config &cfg = dspr.config();
     const tchar *sect = section.c_str();
     const double rt = cfg.get(T("retransmit"), (double)sys.timeout, sect);
-    const double tmo = cfg.get(T("timeout"), (double)(sys.timeout *
-	sys.attempts), sect);
+    const double tmo = cfg.get(T("timeout"), (double)sys.timeout *
+	sys.attempts, sect);
     const FastLocker lkr(lock);
 
     balance = cfg.get(T("balance"), true, sect);
     randcase = cfg.get(T("randomcase"), true, sect);
-    retransmit = max((usec_t)(rt * 1000000.0), (usec_t)100000);
-    maxtime = max((usec_t)(tmo * 1000000.0), 2 * retransmit);
+    retransmit = max((usec_t)max(rt * 1000000.0, 0.0), (usec_t)100000);
+    maxtime = max((usec_t)max(tmo * 1000000.0, 0.0), 2 * retransmit);
     socks = max(tcp ? cfg.get(T("tcpsockets"), 1U, sect) :
 	cfg.get(T("udpsockets"), 1U, sect), 1U);
     for (const auto &c : conns) {
@@ -1352,9 +1351,9 @@ void Resolver::Mux::TCPConn::Sock::onReadable(void) {
 	    uchar *p = in.data() + off;
 	    const uint len = be16(p);
 
-	    if (got - off < len + 2) {
-		if (in.size() < len + 2)
-		    in.resize(len + 2);
+	    if (got - off < len + 2UL) {
+		if (in.size() < len + 2UL)
+		    in.resize(len + 2UL);
 		break;
 	    }
 	    if (len >= HDRLEN) {
@@ -1883,7 +1882,7 @@ void Resolver::Cache::refresh(const SysConfig &sys) {
     edns = cfg.get(T("edns"), true, sect) ? (ushort)clamp(cfg.get(T("ednssize"),
 	1232U, sect), 512U, MAXUDP) : (ushort)0;
     maxentries = max(cfg.get(T("cachesize"), 10000U, sect), 1U);
-    maxttl = (uint)(cfg.get(T("cachetime"), 5.0, sect) * 60.0);
+    maxttl = (uint)max(cfg.get(T("cachetime"), 5.0, sect) * 60.0, 0.0);
     minttl = cfg.get(T("mincachetime"), 0U, sect);
     negttl = min(cfg.get(T("negcachetime"), 300U, sect), maxttl);
     prefetch = cfg.get(T("prefetch"), true, sect);

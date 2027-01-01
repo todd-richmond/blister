@@ -167,9 +167,9 @@ private:
 
     struct Query {
 	string name;
-	uint optsize, qend;
-	ushort id, type;
-	bool opt, upper = false;
+	uint optsize = 0, qend = 0;
+	ushort id = 0, type = 0;
+	bool opt = false, upper = false;
     };
 
     bool handle(const uchar *p, uint n, bool tcp, vector<vector<uchar>> &out);
@@ -504,7 +504,7 @@ void FakeDNS::TCPSock::onReadable(void) {
 	    const uint len = be16(&in[off]);
 	    vector<vector<uchar>> rs;
 
-	    if (srv.handle(&in[off + 2], len, true, rs)) {
+	    if (srv.handle(&in[(size_t)off + 2], len, true, rs)) {
 		for (const auto &rr : rs) {
 		    put16(out, (uint)rr.size());
 		    out.insert(out.end(), rr.begin(), rr.end());
@@ -1071,8 +1071,8 @@ static void corrupt_pass(void) {
 
     for (uint i = 0; i < CORRUPT; ++i) {
 	const string name = format("{}.corrupt.test", i);
-	const ResolverResponse r = ask(name.c_str(), i % 3 ? DNSType::A :
-	    DNSType::AAAA, i % 5 ? DNSMode::UDP : DNSMode::TCP, true);
+	const ResolverResponse r = ask(name.c_str(), (i % 3) ? DNSType::A :
+	    DNSType::AAAA, (i % 5) ? DNSMode::UDP : DNSMode::TCP, true);
 
 	for (const auto &records : {r.answers(), r.authority()}) {
 	    for (const auto &rr : records) {

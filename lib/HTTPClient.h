@@ -584,6 +584,18 @@ protected:
     Sockaddr addr;
 
 private:
+    template<class C>
+    friend class AsyncHTTPClientPool;
+
+    // Reserve an idle client, otherwise return its outstanding request count.
+    uint reserveIdle(void) {
+	uint n = pending.load(memory_order_relaxed);
+
+	if (n == 1)
+	    pending.compare_exchange_strong(n, 2);
+	return n - 1;
+    }
+
     // CONNECT response
     class Reply: public HTTPResponse {
     public:

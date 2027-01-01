@@ -124,10 +124,12 @@ public:
 private:
     class DLL_LOCAL Stats: nocopy {
     public:
-	// hash, tot and slots 0-5 (< 1s) share the first cache line
-	alignas(64) strhash_t hash;
-	atomic<uint64_t> tot = 0;
-	atomic<uint64_t> cnts[TIMINGSLOTS]{};
+	struct Counters {
+	    atomic<uint64_t> tot = 0;
+	    atomic<uint64_t> cnts[TIMINGSLOTS]{};
+	};
+	alignas(CACHELINE_SZ) Counters a, b;
+	strhash_t hash;
 	uint klen;
 	tchar key[];
 
