@@ -1256,8 +1256,10 @@ void Resolver::Mux::refresh(const SysConfig &sys) {
 
     balance = cfg.get(T("balance"), true, sect);
     randcase = cfg.get(T("randomcase"), true, sect);
-    retransmit = max((usec_t)max(rt * 1000000.0, 0.0), (usec_t)100000);
-    maxtime = max((usec_t)max(tmo * 1000000.0, 0.0), 2 * retransmit);
+    retransmit = max((usec_t)(llong)max(rt * 1000000.0, 0.0),
+	(usec_t)100000);
+    maxtime = max((usec_t)(llong)max(tmo * 1000000.0, 0.0),
+	2 * retransmit);
     socks = max(tcp ? cfg.get(T("tcpsockets"), 1U, sect) :
 	cfg.get(T("udpsockets"), 1U, sect), 1U);
     for (const auto &c : conns) {
@@ -1350,10 +1352,11 @@ void Resolver::Mux::TCPConn::Sock::onReadable(void) {
 	while (got - off >= 2) {
 	    uchar *p = in.data() + off;
 	    const uint len = be16(p);
+	    const size_t need = (size_t)len + 2;
 
-	    if (got - off < len + 2UL) {
-		if (in.size() < len + 2UL)
-		    in.resize(len + 2UL);
+	    if (got - off < need) {
+		if (in.size() < need)
+		    in.resize(need);
 		break;
 	    }
 	    if (len >= HDRLEN) {
@@ -1882,7 +1885,8 @@ void Resolver::Cache::refresh(const SysConfig &sys) {
     edns = cfg.get(T("edns"), true, sect) ? (ushort)clamp(cfg.get(T("ednssize"),
 	1232U, sect), 512U, MAXUDP) : (ushort)0;
     maxentries = max(cfg.get(T("cachesize"), 10000U, sect), 1U);
-    maxttl = (uint)max(cfg.get(T("cachetime"), 5.0, sect) * 60.0, 0.0);
+    maxttl = (uint)(llong)max(cfg.get(T("cachetime"), 5.0, sect) * 60.0,
+	0.0);
     minttl = cfg.get(T("mincachetime"), 0U, sect);
     negttl = min(cfg.get(T("negcachetime"), 300U, sect), maxttl);
     prefetch = cfg.get(T("prefetch"), true, sect);
@@ -2119,7 +2123,7 @@ void Resolver::metrics(PrometheusWriter &w) {
 	    if constexpr (same_as<V, uint>)
 		w.counter(f, ss.*m, l);
 	    else
-		w.gauge(f, (double)(ss.*m), l);
+		w.gauge(f, ss.*m, l);
 	});
     };
 

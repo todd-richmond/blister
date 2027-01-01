@@ -214,10 +214,10 @@ template<class R, class... Args>
 void HTTPTest::connect(uint count, ulong delay, ulong nap, Args &...args) {
     for (uint u = 0; u < count; u++) {
 	// NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-	auto *ac = new AsyncClient<R>(*this, nap, args...);
+	auto &ac = *new AsyncClient<R>(*this, nap, args...);
 
-	ac->detach();
-	ac->start(stagger(u, count, delay, nap));
+	ac.detach();
+	ac.start(stagger(u, count, delay, nap));
     }
 }
 
@@ -946,13 +946,13 @@ static void retrytest(HTTPTest &ht, Config &cfg) {
 
     {
 	AsyncHTTPClientPool<AsyncHTTPClient> apool(ht);
-	auto pp = make_unique<PoolProbe<AsyncHTTPClient>>(ht, apool);
-	const auto &r = pp->result();
+	PoolProbe<AsyncHTTPClient> pp(ht, apool);
+	const auto &r = pp.result();
 
 	check(apool.refresh(T("retry")));
-	check(pp->get() && r.status() == 200 && string_view(r.data(),
+	check(pp.get() && r.status() == 200 && string_view(r.data(),
 	    r.size()) == "a");
-	check(pp->get() && r.err() == EFBIG);
+	check(pp.get() && r.err() == EFBIG);
     }
     {
 	HTTPClientPool<> spool;
