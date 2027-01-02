@@ -42,7 +42,7 @@ Other build systems:
 | --- | --- |
 | `CHECK_CLANG_TIDY`, `CHECK_CPPCHECK`, `CHECK_CPPLINT`, `CHECK_IWYU` | run that static analyzer during the build; `CHECK_ALL` enables clang-tidy, cppcheck and cpplint |
 | `CHECK_TSAN=<sanitizer>` | sanitizer build (`ON` means thread) |
-| `PGO=generate\|use` | profile-guided optimization; profiles live in `.pgo/`; clang needs `--target pgo-merge` between the two steps |
+| `PGO=generate\|use` | profile-guided optimization; profiles live in `.pgo/` |
 | `COMPILE_LIBCPP` | `COMPILE_LLVM` linked to libc++, with an RPATH to its directory |
 | `COMPILE_LLVM` | build with clang/clang++ from `PATH`; on Linux uses the libstdc++ of the `g++` in `PATH` |
 | `COMPILE_PCH` | precompiled headers (default on) |
@@ -57,12 +57,12 @@ Train on the test suite: its echo, HTTP/HTTPS, DNS and SMTP runs exercise the ho
 cmake -DCMAKE_BUILD_TYPE=Release -DPGO=generate . &&
 cmake --build . -j4 &&
 ctest --output-on-failure &&
-cmake --build . --target pgo-merge &&	# clang only
+cmake --build . --target pgo-merge &&
 cmake -DPGO=use . &&
 cmake --build . --clean-first -j4
 ```
 
-Clang writes raw profiles, so `pgo-merge` converts them with the `llvm-profdata` that matches the compiler. GCC uses its profiles directly and has no `pgo-merge` target, so omit that line. With `configure --with-pgo`, run `llvm-profdata merge -output=.pgo/default.profdata .pgo` before the `use` build.
+Clang writes raw profiles, so `pgo-merge` converts them with the `llvm-profdata` that matches the compiler. GCC uses its profiles directly, so `pgo-merge` is a no-op there. With `configure --with-pgo`, run `llvm-profdata merge -output=.pgo/default.profdata .pgo` before the `use` build.
 
 Later builds in this directory keep using the profile until you reconfigure with `-DPGO=` (`build/build` also resets it). The profile stays in `.pgo/` but goes stale as code changes: a function that changed since training is silently built without PGO, so rerun the steps above after significant edits.
 

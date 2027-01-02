@@ -224,6 +224,8 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_COMPILER_IS_CLANG)
 		COMMAND ${PROGRAM_LLVM_PROFDATA} merge -output=${PGO_DIR}/default.profdata ${PGO_DIR}
 		COMMENT "Merging PGO profiles")
 	endif()
+    elseif(PGO)
+	add_custom_target(pgo-merge)	# gcc uses its profiles directly
     endif()
     set(COMMON_C_FLAGS_DEBUG "-O1 -fno-inline -fno-omit-frame-pointer -fno-optimize-sibling-calls -ggdb -gz -D_DEBUG")
     set(COMMON_C_FLAGS_MINSIZEREL "-Os")
@@ -394,7 +396,7 @@ add_custom_target(distclean)
 add_custom_command(
     COMMENT "Cleaning distribution"
     COMMAND $(MAKE) clean
-    COMMAND find . -name .lto -o -name CMakeFiles -o -name CMakeCache.txt -o -name cmake_install.cmake -o -name \\*.ninja -o -name Makefile | xargs rm -rf
+    COMMAND find . -name .cache -o -name .lto -o -name .pgo -o -name CMakeFiles -o -name CMakeCache.txt -o -name CTestTestfile.cmake -o -name Testing -o -name compile_commands.json -o -name cmake_install.cmake -o -name \\*.ninja -o -name Makefile | xargs rm -rf
     POST_BUILD
     TARGET distclean)
 
