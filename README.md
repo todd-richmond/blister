@@ -42,27 +42,29 @@ Other build systems:
 | --- | --- |
 | `CHECK_CLANG_TIDY`, `CHECK_CPPCHECK`, `CHECK_CPPLINT`, `CHECK_IWYU` | run that static analyzer during the build; `CHECK_ALL` enables clang-tidy, cppcheck and cpplint |
 | `CHECK_TSAN=<sanitizer>` | sanitizer build (`ON` means thread) |
-| `PGO=generate\|use` | profile-guided optimization; profiles live in `.pgo/` |
+| `PGO=generate\|use` | profile-guided optimization; profiles live in `.pgo/`; clang needs `--target pgo-merge` between the two steps |
 | `COMPILE_LIBCPP` | `COMPILE_LLVM` linked to libc++, with an RPATH to its directory |
 | `COMPILE_LLVM` | build with clang/clang++ from `PATH`; on Linux uses the libstdc++ of the `g++` in `PATH` |
 | `COMPILE_PCH` | precompiled headers (default on) |
 
 `configure` has equivalents for the sanitizer and PGO builds: `--enable-tsan` and `--with-pgo=generate|use`. Like CMake it uses OpenSSL 3.5 or newer from the compiler prefix, else pkg-config; `--with-openssl=DIR|no` overrides.
 
-### GCC profile-guided build
+### Profile-guided build
 
-Train on traffic representative of the service. This example uses echo, HTTP and HTTPS (requires OpenSSL). Keep the same build directory and its `.pgo/` profiles, but rebuild all objects when switching modes.
+Train on the test suite: its echo, HTTP/HTTPS, DNS and SMTP runs exercise the hot paths and keep the rest of the library from being treated as cold (HTTPS tests require OpenSSL). Run it from the source directory; profiles go in `.pgo/`. Rebuild all objects when switching modes.
 
 ```sh
-b=$(mktemp -d) &&
-cmake -S . -B "$b" -DCMAKE_BUILD_TYPE=Release -DPGO=generate &&
-cmake --build "$b" -j4 --target echotest httptest &&
-timeout 60 "$b/test/echotest" -l 500000 &&
-timeout 60 "$b/test/httptest" -l 500000 &&
-timeout 60 "$b/test/httptest" -l 200000 -ssl &&
-cmake -S . -B "$b" -DPGO=use &&
-cmake --build "$b" --clean-first -j4 --target echotest httptest
+cmake -DCMAKE_BUILD_TYPE=Release -DPGO=generate . &&
+cmake --build . -j4 &&
+ctest --output-on-failure &&
+cmake --build . --target pgo-merge &&	# clang only
+cmake -DPGO=use . &&
+cmake --build . --clean-first -j4
 ```
+
+Clang writes raw profiles, so `pgo-merge` converts them with the `llvm-profdata` that matches the compiler. GCC uses its profiles directly and has no `pgo-merge` target, so omit that line. With `configure --with-pgo`, run `llvm-profdata merge -output=.pgo/default.profdata .pgo` before the `use` build.
+
+Later builds in this directory keep using the profile until you reconfigure with `-DPGO=` (`build/build` also resets it). The profile stays in `.pgo/` but goes stale as code changes: a function that changed since training is silently built without PGO, so rerun the steps above after significant edits.
 
 ## Try it
 

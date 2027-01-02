@@ -249,7 +249,7 @@ case $with_pgo in
 	COMMON_CFLAGS="$COMMON_CFLAGS -fprofile-generate=$pgo_dir -fprofile-update=atomic" ;;
     use)
 	if test "$compiler_clang" = yes; then
-	    COMMON_CFLAGS="$COMMON_CFLAGS -fprofile-use=$pgo_dir/default.profdata"
+	    COMMON_CFLAGS="$COMMON_CFLAGS -fprofile-use=$pgo_dir/default.profdata -Wno-backend-plugin"
 	else
 	    COMMON_CFLAGS="$COMMON_CFLAGS -fprofile-use=$pgo_dir -fprofile-partial-training -Wno-missing-profile"
 	fi ;;

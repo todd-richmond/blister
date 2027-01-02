@@ -208,7 +208,21 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_COMPILER_IS_CLANG)
 	if(CMAKE_COMPILER_IS_GNUCXX)
 	    set(COMMON_C_FLAGS "${COMMON_C_FLAGS} -fprofile-use=${PGO_DIR} -fprofile-partial-training -Wno-missing-profile")
 	else()
-	    set(COMMON_C_FLAGS "${COMMON_C_FLAGS} -fprofile-use=${PGO_DIR}/default.profdata")
+	    set(COMMON_C_FLAGS "${COMMON_C_FLAGS} -fprofile-use=${PGO_DIR}/default.profdata -Wno-backend-plugin")	# stale hashes for shared inline/main
+	endif()
+    endif()
+    if(PGO AND CMAKE_COMPILER_IS_CLANG)
+	if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+	    execute_process(COMMAND xcrun -f llvm-profdata
+		OUTPUT_VARIABLE PROGRAM_LLVM_PROFDATA OUTPUT_STRIP_TRAILING_WHITESPACE)
+	else()
+	    get_filename_component(CXX_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+	    find_program(PROGRAM_LLVM_PROFDATA NAMES llvm-profdata HINTS "${CXX_DIR}")
+	endif()
+	if(PROGRAM_LLVM_PROFDATA)
+	    add_custom_target(pgo-merge
+		COMMAND ${PROGRAM_LLVM_PROFDATA} merge -output=${PGO_DIR}/default.profdata ${PGO_DIR}
+		COMMENT "Merging PGO profiles")
 	endif()
     endif()
     set(COMMON_C_FLAGS_DEBUG "-O1 -fno-inline -fno-omit-frame-pointer -fno-optimize-sibling-calls -ggdb -gz -D_DEBUG")
